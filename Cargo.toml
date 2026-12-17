@@ -14,7 +14,7 @@ license = "MIT"
 authors = ["ElOmar3"]
 
 [workspace.dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "signal", "sync", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "signal", "sync", "macros", "io-util"] }
 getrandom = "0.3"
 
 [workspace.lints.clippy]

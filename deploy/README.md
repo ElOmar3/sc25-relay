@@ -52,7 +52,7 @@ Copia el archivo [`deploy/sc25-relay.service`](sc25-relay.service) al servidor:
 sudo install -m 0644 deploy/sc25-relay.service /etc/systemd/system/sc25-relay.service
 ```
 
-### Personalización opcional de argumentos
+### Personalización opcional de argumentos y directorio público HTTP (`/api/rooms`)
 
 Los argumentos por defecto de la unidad son:
 
@@ -60,13 +60,26 @@ Los argumentos por defecto de la unidad son:
 --control-bind 0.0.0.0:40199 --public-bind-ip 0.0.0.0 --port-start 41000 --port-end 45000 --max-rooms-per-ip 3 --max-peers-per-room 64
 ```
 
-Si deseas modificarlos sin editar la unidad `systemd`, crea `/etc/default/sc25-relay`:
+El servidor HTTP de solo lectura (`/health` y `/api/rooms`) viene **desactivado por defecto** (`--http-bind` omitido). Para activarlo de forma segura (y opcionalmente ajustar `SC25_RELAY_ARGS`), configura `/etc/default/sc25-relay` usando variables de entorno —así el secreto `SC25_HTTP_TOKEN` nunca aparece en la línea de comandos (`ps aux`)— y restringe el archivo con permisos **`0600`**:
 
 ```bash
-sudo tee /etc/default/sc25-relay >/dev/null <<'EOF'
-SC25_RELAY_ARGS="--control-bind 0.0.0.0:40199 --public-bind-ip 0.0.0.0 --port-start 41000 --port-end 45000 --max-rooms-per-ip 3 --max-peers-per-room 64 --room-timeout-secs 45 --peer-timeout-secs 90"
+# Genera un secreto aleatorio fuerte para proteger GET /api/rooms
+SECRET="$(openssl rand -hex 32)"
+
+sudo install -m 0600 -o root -g root /dev/null /etc/default/sc25-relay
+sudo tee /etc/default/sc25-relay >/dev/null <<EOF
+SC25_RELAY_ARGS="--control-bind 0.0.0.0:40199 --public-bind-ip 0.0.0.0 --port-start 41000 --port-end 45000 --max-rooms-per-ip 3 --max-peers-per-room 64"
+SC25_HTTP_BIND="127.0.0.1:40299"
+SC25_PUBLIC_ADVERTISED_IP="<TU_IPV4_PUBLICA_DEL_VPS>"
+SC25_HTTP_TOKEN="${SECRET}"
 EOF
+sudo chmod 0600 /etc/default/sc25-relay
 ```
+
+> **Seguridad recomendada para `/api/rooms`:**
+> - `systemd` lee `EnvironmentFile=-/etc/default/sc25-relay` como `root` antes de bajar privilegios a `User=sc25relay`, por lo que `chmod 0600` (propiedad `root:root`) impide que otros usuarios locales lean `SC25_HTTP_TOKEN`.
+> - Si expones el endpoint a la Cloudflare Pages Function (`sc25-web`), enlaza `SC25_HTTP_BIND` en `127.0.0.1:40299` detrás de un reverse proxy HTTPS (Caddy/Nginx/Cloudflare Tunnel) y configura `RELAY_API_URL` + el mismo token en Cloudflare Pages (`Authorization: Bearer <token>` o `X-Relay-Token: <token>`).
+> - Las salas privadas (hosts ejecutados sin `--public`) **nunca** aparecen en `/api/rooms`.
 
 ### Habilitar e iniciar el servicio
 
@@ -135,6 +148,10 @@ sudo journalctl -u sc25-relay -f
 
 # Verificar que el puerto UDP 40199 está abierto y asociado a sc25-relay
 sudo ss -lunp | grep 40199
+
+# Si activaste el servidor HTTP en 127.0.0.1:40299, verifica /health y /api/rooms:
+curl -s http://127.0.0.1:40299/health
+curl -s -H "Authorization: Bearer <TU_SC25_HTTP_TOKEN>" http://127.0.0.1:40299/api/rooms
 ```
 
 Desde tu PC Windows con Survivalcraft 2.5 hosteando un mundo, ejecuta:

@@ -9,7 +9,11 @@ Type=simple
 User=sc25relay
 Group=sc25relay
 
-# Default flags (can be overridden in /etc/default/sc25-relay via SC25_RELAY_ARGS)
+# Default flags (override in /etc/default/sc25-relay via SC25_RELAY_ARGS).
+# Optional HTTP directory variables (keep in /etc/default/sc25-relay with chmod 0600):
+#   SC25_HTTP_BIND=127.0.0.1:40299
+#   SC25_PUBLIC_ADVERTISED_IP=<PUBLIC_IPV4>
+#   SC25_HTTP_TOKEN=<STRONG_RANDOM_SECRET>
 Environment="SC25_RELAY_ARGS=--control-bind 0.0.0.0:40199 --public-bind-ip 0.0.0.0 --port-start 41000 --port-end 45000 --max-rooms-per-ip 3 --max-peers-per-room 64"
 EnvironmentFile=-/etc/default/sc25-relay
 

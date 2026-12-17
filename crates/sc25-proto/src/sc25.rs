@@ -44,6 +44,8 @@ pub const SCSI_INFO_VERSION: u8 = 0x01;
 pub const SCDQ_PACKET_LEN: usize = 16;
 /// Maximum size of the inner `SCSI` block in bytes.
 pub const SCSI_MAX_BLOCK_LEN: usize = 512;
+/// Maximum Unicode character count for sanitized public directory text fields.
+pub const MAX_PUBLIC_TEXT_CHARS: usize = 48;
 
 /// Defensive maximum UTF-8 byte length for any single `SCSI` string field.
 ///
@@ -222,6 +224,60 @@ impl ServerInfo {
     pub fn connect_nonce_hex(&self) -> String {
         format_hex_lower(&self.connect_nonce)
     }
+
+    /// Converts this parsed `SCSI` payload into a sanitized summary safe for public directory APIs.
+    pub fn to_public_summary(&self) -> PublicRoomSummary {
+        PublicRoomSummary::from_server_info(self)
+    }
+}
+
+/// Sanitized room metadata extracted from a valid Survivalcraft 2.5 `SCSI` packet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicRoomSummary {
+    pub world_name: String,
+    pub host_name: String,
+    pub players: u8,
+    pub max_players: u8,
+    pub password_required: bool,
+    pub game_version: String,
+    pub game_mode: u8,
+}
+
+impl PublicRoomSummary {
+    /// Builds a sanitized [`PublicRoomSummary`] from a parsed [`ServerInfo`].
+    pub fn from_server_info(info: &ServerInfo) -> Self {
+        Self {
+            world_name: sanitize_public_text(&info.instance_name, MAX_PUBLIC_TEXT_CHARS),
+            host_name: sanitize_public_text(&info.host_name, MAX_PUBLIC_TEXT_CHARS),
+            players: info.current_players,
+            max_players: info.max_players,
+            password_required: info.password_required(),
+            game_version: sanitize_public_text(&info.game_version, MAX_PUBLIC_TEXT_CHARS),
+            game_mode: info.game_mode,
+        }
+    }
+}
+
+/// Removes control characters (`< 0x20`, `0x7F`, and Unicode control characters), trims outer
+/// whitespace, and truncates to at most `max_chars` Unicode scalar values.
+pub fn sanitize_public_text(input: &str, max_chars: usize) -> String {
+    let cleaned: String = input.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = cleaned.trim();
+    let truncated: String = trimmed.chars().take(max_chars).collect();
+    truncated.trim_end().to_owned()
+}
+
+/// Validates and parses a raw `SCSI` datagram (`<= 512` bytes) into a sanitized
+/// [`PublicRoomSummary`] suitable for publishing in `/api/rooms`.
+pub fn parse_public_room_summary(raw_scsi: &[u8]) -> Result<PublicRoomSummary, Sc25Error> {
+    if raw_scsi.len() > SCSI_MAX_BLOCK_LEN {
+        return Err(Sc25Error::PacketTooLarge {
+            actual: raw_scsi.len(),
+            max: SCSI_MAX_BLOCK_LEN,
+        });
+    }
+    let info = parse_scsi(raw_scsi)?;
+    Ok(PublicRoomSummary::from_server_info(&info))
 }
 
 /// Strictly and defensively parses a Survivalcraft 2.5 `SCSI` UDP datagram.
@@ -790,5 +846,67 @@ mod tests {
         let dump = format_hex_dump(b"\x01\x06SCDQ\x01\x00");
         assert!(dump.contains("0000  01 06 53 43 44 51 01 00"));
         assert!(dump.contains("|..SCDQ..|"));
+    }
+
+    #[test]
+    fn sanitize_public_text_strips_controls_and_truncates_utf8_safely() {
+        assert_eq!(
+            sanitize_public_text("  \x00\x07Hola\n\r\tMundo\x1B\x7F!  ", 48),
+            "HolaMundo!"
+        );
+
+        let long_ascii = "A".repeat(80);
+        let sanitized_ascii = sanitize_public_text(&long_ascii, MAX_PUBLIC_TEXT_CHARS);
+        assert_eq!(sanitized_ascii.chars().count(), MAX_PUBLIC_TEXT_CHARS);
+
+        let long_utf8 = "🎮".repeat(60);
+        let sanitized_utf8 = sanitize_public_text(&long_utf8, MAX_PUBLIC_TEXT_CHARS);
+        assert_eq!(sanitized_utf8.chars().count(), MAX_PUBLIC_TEXT_CHARS);
+
+        assert_eq!(sanitize_public_text("\x00\x1F\x7F   ", 48), "");
+    }
+
+    #[test]
+    fn parse_public_room_summary_validates_and_sanitizes_scsi() {
+        let mut info = sample_server_info();
+        info.instance_name = format!("\x01  {}\x7F", "MundoSuperLargo".repeat(6));
+        info.host_name = "Anfitrion\r\n\t\x1B[31mEvil".to_owned();
+        info.game_version = " 2.5.42.0\x00 ".to_owned();
+        let mut wire = Vec::new();
+        encode_scsi(&info, &mut wire).unwrap();
+
+        let summary = parse_public_room_summary(&wire).unwrap();
+        assert_eq!(summary.world_name.chars().count(), MAX_PUBLIC_TEXT_CHARS);
+        assert!(!summary.world_name.chars().any(char::is_control));
+        assert_eq!(summary.host_name, "Anfitrion[31mEvil");
+        assert_eq!(summary.players, 3);
+        assert_eq!(summary.max_players, 8);
+        assert!(summary.password_required);
+        assert_eq!(summary.game_version, "2.5.42.0");
+        assert_eq!(summary.game_mode, 2);
+
+        // Corrupt SCSI rejected
+        let mut corrupt = wire.clone();
+        corrupt[2..6].copy_from_slice(b"XXXX");
+        assert!(matches!(
+            parse_public_room_summary(&corrupt),
+            Err(Sc25Error::InvalidMagic { .. })
+        ));
+
+        // Empty rejected
+        assert!(matches!(
+            parse_public_room_summary(&[]),
+            Err(Sc25Error::Truncated { .. })
+        ));
+
+        // Oversized (> 512 bytes) rejected even if <= COMMS_MAX_PACKET_SIZE (1024)
+        let oversized = vec![0x01_u8; SCSI_MAX_BLOCK_LEN + 1];
+        assert_eq!(
+            parse_public_room_summary(&oversized),
+            Err(Sc25Error::PacketTooLarge {
+                actual: SCSI_MAX_BLOCK_LEN + 1,
+                max: SCSI_MAX_BLOCK_LEN,
+            })
+        );
     }
 }

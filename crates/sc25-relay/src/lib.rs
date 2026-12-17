@@ -11,13 +11,20 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use sc25_proto::sc25::parse_public_room_summary;
 use sc25_proto::tunnel::{
     reject_reason_str, TunnelMessage, MAX_GAME_DATAGRAM_LEN, MAX_TUNNEL_DATAGRAM_LEN,
     REJECT_REASON_INTERNAL_ERROR, REJECT_REASON_IP_LIMIT_REACHED, REJECT_REASON_POOL_EXHAUSTED,
 };
-use tokio::net::UdpSocket;
-use tokio::sync::{mpsc, watch};
+use tokio::net::{TcpListener, UdpSocket};
+use tokio::sync::{mpsc, watch, RwLock};
 use tokio::task::JoinHandle;
+
+mod http;
+
+use http::{
+    current_unix_secs, run_http_server, HttpServerConfig, PublicRoomDirectory, PublicRoomEntry,
+};
 
 /// Default control bind address (`0.0.0.0:40199`).
 pub const DEFAULT_CONTROL_BIND: SocketAddr =
@@ -36,10 +43,19 @@ pub const DEFAULT_MAX_PEERS_PER_ROOM: usize = 64;
 pub const DEFAULT_ROOM_TIMEOUT_SECS: u64 = 45;
 /// Default peer inactivity timeout in seconds.
 pub const DEFAULT_PEER_TIMEOUT_SECS: u64 = 90;
+/// Default public directory metadata expiration timeout in seconds (without refresh).
+pub const DEFAULT_META_TIMEOUT_SECS: u64 = 35;
 /// Default maximum new peers created per source IP within [`DEFAULT_PEER_RATE_WINDOW`].
 pub const DEFAULT_PEER_RATE_LIMIT: usize = 12;
 /// Default sliding window for per-IP new-peer creation rate limiting.
 pub const DEFAULT_PEER_RATE_WINDOW: Duration = Duration::from_secs(10);
+
+/// Environment variable name for optional HTTP directory bind address (`--http-bind`).
+pub const ENV_HTTP_BIND: &str = "SC25_HTTP_BIND";
+/// Environment variable name for optional public advertised IPv4 (`--public-advertised-ip`).
+pub const ENV_PUBLIC_ADVERTISED_IP: &str = "SC25_PUBLIC_ADVERTISED_IP";
+/// Environment variable name for optional HTTP API bearer/header token (`--http-token`).
+pub const ENV_HTTP_TOKEN: &str = "SC25_HTTP_TOKEN";
 
 const ROOM_CHANNEL_CAPACITY: usize = 512;
 const UDP_RECV_BUF_LEN: usize = 2048;
@@ -57,8 +73,15 @@ pub struct RelayConfig {
     pub max_peers_per_room: usize,
     pub room_timeout: Duration,
     pub peer_timeout: Duration,
+    pub meta_timeout: Duration,
     pub peer_creation_rate_limit: usize,
     pub peer_creation_rate_window: Duration,
+    /// Optional HTTP/1.1 read-only bind address (`GET /health`, `GET /api/rooms`). `None` disables HTTP.
+    pub http_bind: Option<SocketAddr>,
+    /// Optional public IPv4 used to construct `address: "<ip>:<port>"` in `/api/rooms`.
+    pub public_advertised_ip: Option<Ipv4Addr>,
+    /// Optional shared secret required by `GET /api/rooms` (`Authorization: Bearer` or `X-Relay-Token`).
+    pub http_token: Option<String>,
 }
 
 impl Default for RelayConfig {
@@ -72,8 +95,12 @@ impl Default for RelayConfig {
             max_peers_per_room: DEFAULT_MAX_PEERS_PER_ROOM,
             room_timeout: Duration::from_secs(DEFAULT_ROOM_TIMEOUT_SECS),
             peer_timeout: Duration::from_secs(DEFAULT_PEER_TIMEOUT_SECS),
+            meta_timeout: Duration::from_secs(DEFAULT_META_TIMEOUT_SECS),
             peer_creation_rate_limit: DEFAULT_PEER_RATE_LIMIT,
             peer_creation_rate_window: DEFAULT_PEER_RATE_WINDOW,
+            http_bind: None,
+            public_advertised_ip: None,
+            http_token: None,
         }
     }
 }
@@ -105,14 +132,25 @@ impl RelayConfig {
         if self.peer_timeout.is_zero() {
             return Err(String::from("--peer-timeout-secs must be greater than 0"));
         }
+        if self.meta_timeout.is_zero() {
+            return Err(String::from("meta_timeout must be greater than 0"));
+        }
         if self.peer_creation_rate_limit == 0 {
             return Err(String::from("peer creation rate limit must be > 0"));
+        }
+        if let Some(ref token) = self.http_token {
+            if token.trim().is_empty() {
+                return Err(String::from("--http-token cannot be empty"));
+            }
         }
         Ok(())
     }
 
     fn cleanup_interval(&self) -> Duration {
-        let min_timeout = self.room_timeout.min(self.peer_timeout);
+        let min_timeout = self
+            .room_timeout
+            .min(self.peer_timeout)
+            .min(self.meta_timeout);
         let third = min_timeout / 3;
         third.clamp(Duration::from_millis(50), Duration::from_secs(5))
     }
@@ -141,13 +179,54 @@ pub fn print_usage() {
     println!("    --max-peers-per-room <USIZE>   Max active peers per room (default: {DEFAULT_MAX_PEERS_PER_ROOM})");
     println!("    --room-timeout-secs <U64>      Room inactivity timeout in seconds (default: {DEFAULT_ROOM_TIMEOUT_SECS})");
     println!("    --peer-timeout-secs <U64>      Peer inactivity timeout in seconds (default: {DEFAULT_PEER_TIMEOUT_SECS})");
+    println!("    --http-bind <IP:PORT>          Enable read-only HTTP directory API (/health, /api/rooms) (env: {ENV_HTTP_BIND})");
+    println!("    --public-advertised-ip <IPV4>  Public IPv4 advertised in /api/rooms addresses (env: {ENV_PUBLIC_ADVERTISED_IP})");
+    println!("    --http-token <SECRET>          Require Bearer/X-Relay-Token auth on /api/rooms (env: {ENV_HTTP_TOKEN})");
     println!("    -h, --help                     Show this help message");
 }
 
-/// Parses command-line arguments (without argv[0]) into [`CliOptions`].
+/// Parses command-line arguments (without argv[0]) into [`CliOptions`], also reading
+/// `SC25_HTTP_BIND`, `SC25_PUBLIC_ADVERTISED_IP`, and `SC25_HTTP_TOKEN` from the environment.
 pub fn parse_args(args: &[String]) -> Result<CliOptions, String> {
+    let env_http_bind = std::env::var(ENV_HTTP_BIND).ok();
+    let env_advertised_ip = std::env::var(ENV_PUBLIC_ADVERTISED_IP).ok();
+    let env_http_token = std::env::var(ENV_HTTP_TOKEN).ok();
+    parse_args_with_env(
+        args,
+        env_http_bind.as_deref(),
+        env_advertised_ip.as_deref(),
+        env_http_token.as_deref(),
+    )
+}
+
+/// Parses command-line arguments with explicit optional HTTP environment variable values.
+pub fn parse_args_with_env(
+    args: &[String],
+    env_http_bind: Option<&str>,
+    env_public_advertised_ip: Option<&str>,
+    env_http_token: Option<&str>,
+) -> Result<CliOptions, String> {
     let mut cfg = RelayConfig::default();
     let mut show_help = false;
+
+    if let Some(raw) = env_http_bind.map(str::trim).filter(|s| !s.is_empty()) {
+        cfg.http_bind = Some(
+            raw.parse::<SocketAddr>()
+                .map_err(|_| format!("invalid {ENV_HTTP_BIND} '{raw}': expected IP:PORT"))?,
+        );
+    }
+    if let Some(raw) = env_public_advertised_ip
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        cfg.public_advertised_ip =
+            Some(raw.parse::<Ipv4Addr>().map_err(|_| {
+                format!("invalid {ENV_PUBLIC_ADVERTISED_IP} '{raw}': expected IPv4")
+            })?);
+    }
+    if let Some(raw) = env_http_token.map(str::trim).filter(|s| !s.is_empty()) {
+        cfg.http_token = Some(raw.to_owned());
+    }
 
     let mut i = 0;
     while i < args.len() {
@@ -211,6 +290,21 @@ pub fn parse_args(args: &[String]) -> Result<CliOptions, String> {
                 })?;
                 cfg.peer_timeout = Duration::from_secs(secs);
             }
+            "--http-bind" => {
+                cfg.http_bind = Some(
+                    value
+                        .parse::<SocketAddr>()
+                        .map_err(|_| format!("invalid --http-bind '{value}': expected IP:PORT"))?,
+                );
+            }
+            "--public-advertised-ip" => {
+                cfg.public_advertised_ip = Some(value.parse::<Ipv4Addr>().map_err(|_| {
+                    format!("invalid --public-advertised-ip '{value}': expected IPv4")
+                })?);
+            }
+            "--http-token" => {
+                cfg.http_token = Some(value.to_owned());
+            }
             other => {
                 return Err(format!("unknown argument: '{other}'"));
             }
@@ -228,14 +322,41 @@ pub fn parse_args(args: &[String]) -> Result<CliOptions, String> {
     })
 }
 
+/// Bound listener addresses reported after [`run_relay_with_bound_addrs`] binds its sockets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelayBoundAddrs {
+    pub control_addr: SocketAddr,
+    pub http_addr: Option<SocketAddr>,
+}
+
 /// Runs the relay server until `shutdown_rx` becomes `true`.
 ///
 /// If `bound_addr_tx` is provided, sends the actual bound control `SocketAddr` right after binding
 /// (useful when binding `:0` in automated tests).
 pub async fn run_relay(
     config: RelayConfig,
-    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown_rx: watch::Receiver<bool>,
     bound_addr_tx: Option<tokio::sync::oneshot::Sender<SocketAddr>>,
+) -> io::Result<()> {
+    if let Some(outer_tx) = bound_addr_tx {
+        let (tx, rx) = tokio::sync::oneshot::channel::<RelayBoundAddrs>();
+        tokio::spawn(async move {
+            if let Ok(addrs) = rx.await {
+                let _ = outer_tx.send(addrs.control_addr);
+            }
+        });
+        run_relay_with_bound_addrs(config, shutdown_rx, Some(tx)).await
+    } else {
+        run_relay_with_bound_addrs(config, shutdown_rx, None).await
+    }
+}
+
+/// Runs the relay server until `shutdown_rx` becomes `true`, reporting both the bound UDP control
+/// socket address and (if enabled) the bound HTTP directory listener address.
+pub async fn run_relay_with_bound_addrs(
+    config: RelayConfig,
+    mut shutdown_rx: watch::Receiver<bool>,
+    bound_addrs_tx: Option<tokio::sync::oneshot::Sender<RelayBoundAddrs>>,
 ) -> io::Result<()> {
     config
         .validate()
@@ -244,8 +365,49 @@ pub async fn run_relay(
     let control_sock = Arc::new(UdpSocket::bind(config.control_bind).await?);
     let actual_control_addr = control_sock.local_addr()?;
 
-    if let Some(tx) = bound_addr_tx {
-        let _ = tx.send(actual_control_addr);
+    let public_rooms: PublicRoomDirectory = Arc::new(RwLock::new(HashMap::new()));
+
+    let (actual_http_addr, http_handle) = if let Some(http_bind) = config.http_bind {
+        let listener = TcpListener::bind(http_bind).await?;
+        let bound_http = listener.local_addr()?;
+        let advertised_ip = config
+            .public_advertised_ip
+            .map(IpAddr::V4)
+            .unwrap_or(config.public_bind_ip);
+        if config.public_advertised_ip.is_none() && config.public_bind_ip.is_unspecified() {
+            println!(
+                "[relay] WARNING: --http-bind is active without --public-advertised-ip while --public-bind-ip is {advertised_ip}; /api/rooms addresses will use {advertised_ip}."
+            );
+        }
+        let http_cfg = Arc::new(HttpServerConfig {
+            advertised_ip,
+            token: config.http_token.clone(),
+            meta_timeout: config.meta_timeout,
+        });
+        println!(
+            "[relay] HTTP directory enabled on http={bound_http} advertised_ip={advertised_ip} auth={}",
+            if config.http_token.is_some() {
+                "token"
+            } else {
+                "none"
+            }
+        );
+        let handle = tokio::spawn(run_http_server(
+            listener,
+            Arc::clone(&public_rooms),
+            http_cfg,
+            shutdown_rx.clone(),
+        ));
+        (Some(bound_http), Some(handle))
+    } else {
+        (None, None)
+    };
+
+    if let Some(tx) = bound_addrs_tx {
+        let _ = tx.send(RelayBoundAddrs {
+            control_addr: actual_control_addr,
+            http_addr: actual_http_addr,
+        });
     }
 
     println!(
@@ -260,7 +422,7 @@ pub async fn run_relay(
         config.peer_timeout.as_secs(),
     );
 
-    let mut state = RelayState::new(config.clone());
+    let mut state = RelayState::new(config.clone(), public_rooms);
     let mut cleanup_tick = tokio::time::interval(config.cleanup_interval());
     cleanup_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Consume immediate first tick.
@@ -303,6 +465,9 @@ pub async fn run_relay(
                     Err(err) => {
                         eprintln!("[relay] fatal control socket error: {err}");
                         state.close_all_rooms().await;
+                        if let Some(handle) = http_handle {
+                            handle.abort();
+                        }
                         return Err(err);
                     }
                 }
@@ -312,6 +477,9 @@ pub async fn run_relay(
 
     println!("[relay] shutting down, closing active rooms...");
     state.close_all_rooms().await;
+    if let Some(handle) = http_handle {
+        let _ = handle.await;
+    }
     println!("[relay] stopped cleanly.");
     Ok(())
 }
@@ -321,16 +489,18 @@ struct RelayState {
     port_pool: PortPool,
     rooms: HashMap<u32, RoomHandle>,
     rooms_per_ip: HashMap<IpAddr, usize>,
+    public_rooms: PublicRoomDirectory,
 }
 
 impl RelayState {
-    fn new(config: RelayConfig) -> Self {
+    fn new(config: RelayConfig, public_rooms: PublicRoomDirectory) -> Self {
         let port_pool = PortPool::new(config.port_start, config.port_end);
         Self {
             config,
             port_pool,
             rooms: HashMap::new(),
             rooms_per_ip: HashMap::new(),
+            public_rooms,
         }
     }
 
@@ -352,6 +522,10 @@ impl RelayState {
         let Some(room) = self.rooms.remove(&tunnel_id) else {
             return;
         };
+        {
+            let mut dir = self.public_rooms.write().await;
+            dir.remove(&tunnel_id);
+        }
         let _ = room.shutdown_tx.send(true);
         // Drop command channel so the room task exits immediately even if select checks cmd first.
         drop(room.cmd_tx);
@@ -384,6 +558,19 @@ impl RelayState {
         for tunnel_id in expired {
             self.close_room(tunnel_id, "timeout").await;
         }
+
+        let meta_timeout = self.config.meta_timeout;
+        let mut dir = self.public_rooms.write().await;
+        dir.retain(|&id, entry| {
+            let fresh = now.duration_since(entry.meta_updated_at) < meta_timeout;
+            if !fresh {
+                println!(
+                    "[relay] room metadata expired: tunnel_id=0x{id:08x} public_port={}",
+                    entry.public_port
+                );
+            }
+            fresh
+        });
     }
 
     async fn close_all_rooms(&mut self) {
@@ -417,6 +604,7 @@ struct RoomHandle {
     token: u64,
     host_addr: SocketAddr,
     public_port: u16,
+    created_at: Instant,
     last_host_activity: Instant,
     cmd_tx: mpsc::Sender<HostToPeerPacket>,
     host_addr_tx: watch::Sender<SocketAddr>,
@@ -511,6 +699,64 @@ async fn handle_control_packet(
             }
             state.close_room(tunnel_id, "unregistered").await;
         }
+        TunnelMessage::RoomMeta {
+            tunnel_id,
+            token,
+            is_public,
+            raw_scsi,
+        } => {
+            let room_info = state.rooms.get_mut(&tunnel_id).and_then(|room| {
+                if ct_eq_u64(room.token, token) {
+                    room.last_host_activity = Instant::now();
+                    Some((room.public_port, room.created_at))
+                } else {
+                    None
+                }
+            });
+            let Some((public_port, room_created_at)) = room_info else {
+                return;
+            };
+            state.update_room_host_addr(tunnel_id, src);
+
+            if !is_public {
+                let removed = state
+                    .public_rooms
+                    .write()
+                    .await
+                    .remove(&tunnel_id)
+                    .is_some();
+                if removed {
+                    println!(
+                        "[relay] room unpublished: tunnel_id=0x{tunnel_id:08x} public_port={public_port}"
+                    );
+                }
+                return;
+            }
+
+            let Ok(summary) = parse_public_room_summary(raw_scsi) else {
+                return;
+            };
+
+            let now = Instant::now();
+            let entry = PublicRoomEntry {
+                tunnel_id,
+                public_port,
+                summary,
+                room_created_at,
+                meta_updated_at: now,
+                meta_updated_unix_secs: current_unix_secs(),
+            };
+
+            let mut dir = state.public_rooms.write().await;
+            let newly_published = !dir.contains_key(&tunnel_id);
+            if newly_published {
+                println!(
+                    "[relay] room published: tunnel_id=0x{tunnel_id:08x} public_port={public_port} world='{}' players={}/{}",
+                    entry.summary.world_name, entry.summary.players, entry.summary.max_players
+                );
+            }
+            dir.insert(tunnel_id, entry);
+        }
         // Relay-originated message types are ignored if received on the control port.
         TunnelMessage::RegisterAck { .. }
         | TunnelMessage::RegisterReject { .. }
@@ -583,13 +829,15 @@ async fn handle_register(
 
     let join_handle = tokio::spawn(run_room_task(room_params));
 
+    let now = Instant::now();
     state.rooms.insert(
         tunnel_id,
         RoomHandle {
             token,
             host_addr: src,
             public_port,
-            last_host_activity: Instant::now(),
+            created_at: now,
+            last_host_activity: now,
             cmd_tx,
             host_addr_tx,
             shutdown_tx,
@@ -946,7 +1194,7 @@ mod tests {
 
     #[test]
     fn cli_arg_parsing_defaults_and_overrides() {
-        let def = parse_args(&[]).unwrap();
+        let def = parse_args_with_env(&[], None, None, None).unwrap();
         assert!(!def.show_help);
         assert_eq!(def.config.control_bind, DEFAULT_CONTROL_BIND);
         assert_eq!(def.config.public_bind_ip, DEFAULT_PUBLIC_BIND_IP);
@@ -962,6 +1210,27 @@ mod tests {
             def.config.peer_timeout,
             Duration::from_secs(DEFAULT_PEER_TIMEOUT_SECS)
         );
+        assert_eq!(def.config.http_bind, None);
+        assert_eq!(def.config.public_advertised_ip, None);
+        assert_eq!(def.config.http_token, None);
+
+        // Environment variable defaults for HTTP directory options
+        let env_only = parse_args_with_env(
+            &[],
+            Some("127.0.0.1:40299"),
+            Some("160.34.220.57"),
+            Some("env-secret"),
+        )
+        .unwrap();
+        assert_eq!(
+            env_only.config.http_bind,
+            Some("127.0.0.1:40299".parse().unwrap())
+        );
+        assert_eq!(
+            env_only.config.public_advertised_ip,
+            Some(Ipv4Addr::new(160, 34, 220, 57))
+        );
+        assert_eq!(env_only.config.http_token.as_deref(), Some("env-secret"));
 
         let args: Vec<String> = [
             "--control-bind",
@@ -977,11 +1246,21 @@ mod tests {
             "--room-timeout-secs",
             "30",
             "--peer-timeout-secs=60",
+            "--http-bind=127.0.0.1:40300",
+            "--public-advertised-ip",
+            "203.0.113.10",
+            "--http-token=cli-secret",
         ]
         .into_iter()
         .map(String::from)
         .collect();
-        let parsed = parse_args(&args).unwrap();
+        let parsed = parse_args_with_env(
+            &args,
+            Some("127.0.0.1:40299"),
+            Some("160.34.220.57"),
+            Some("env-secret"),
+        )
+        .unwrap();
         assert_eq!(
             parsed.config.control_bind,
             "127.0.0.1:40199".parse().unwrap()
@@ -996,6 +1275,15 @@ mod tests {
         assert_eq!(parsed.config.max_peers_per_room, 32);
         assert_eq!(parsed.config.room_timeout, Duration::from_secs(30));
         assert_eq!(parsed.config.peer_timeout, Duration::from_secs(60));
+        assert_eq!(
+            parsed.config.http_bind,
+            Some("127.0.0.1:40300".parse().unwrap())
+        );
+        assert_eq!(
+            parsed.config.public_advertised_ip,
+            Some(Ipv4Addr::new(203, 0, 113, 10))
+        );
+        assert_eq!(parsed.config.http_token.as_deref(), Some("cli-secret"));
     }
 
     #[test]

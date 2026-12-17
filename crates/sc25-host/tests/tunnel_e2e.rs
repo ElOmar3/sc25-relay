@@ -15,8 +15,9 @@ use sc25_proto::tunnel::{
     TunnelMessage, MAX_GAME_DATAGRAM_LEN, MAX_TUNNEL_DATAGRAM_LEN, REJECT_REASON_IP_LIMIT_REACHED,
     REJECT_REASON_POOL_EXHAUSTED,
 };
-use sc25_relay::{run_relay, RelayConfig};
-use tokio::net::UdpSocket;
+use sc25_relay::{run_relay, run_relay_with_bound_addrs, RelayBoundAddrs, RelayConfig};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{oneshot, watch, Mutex};
 use tokio::time::timeout;
 
@@ -892,4 +893,305 @@ async fn host_closes_local_peer_socket_when_relay_sends_peer_expired() {
     let _ = relay_stop.send(true);
     let _ = timeout(Duration::from_secs(3), relay_handle).await.unwrap();
     mock.stop().await;
+}
+
+async fn start_relay_with_http(
+    mut cfg: RelayConfig,
+) -> (
+    RelayBoundAddrs,
+    watch::Sender<bool>,
+    tokio::task::JoinHandle<()>,
+) {
+    cfg.control_bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    cfg.public_bind_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    cfg.http_bind = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (addr_tx, addr_rx) = oneshot::channel();
+    let handle = tokio::spawn(async move {
+        let _ = run_relay_with_bound_addrs(cfg, shutdown_rx, Some(addr_tx)).await;
+    });
+    let addrs = timeout(Duration::from_secs(3), addr_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    (addrs, shutdown_tx, handle)
+}
+
+async fn http_request(addr: SocketAddr, raw_req: &str) -> (u16, String, String) {
+    let mut stream = timeout(Duration::from_secs(2), TcpStream::connect(addr))
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(Duration::from_secs(2), stream.write_all(raw_req.as_bytes()))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let mut raw_resp = Vec::new();
+    timeout(Duration::from_secs(2), stream.read_to_end(&mut raw_resp))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let resp = String::from_utf8(raw_resp).unwrap();
+    let (headers, body) = resp.split_once("\r\n\r\n").unwrap();
+    let status_line = headers.lines().next().unwrap();
+    let status_code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    (status_code, headers.to_owned(), body.to_owned())
+}
+
+#[tokio::test]
+async fn http_directory_privacy_opt_in_token_auth_and_immediate_cleanup() {
+    let mock_private = MockSc25Server::start().await;
+    let mock_public = MockSc25Server::start().await;
+    let (port_start, port_end) = pick_free_port_range(4).await;
+
+    let secret_token = "test-phase4-relay-secret";
+    let advertised_ip = Ipv4Addr::new(203, 0, 113, 42);
+
+    let relay_cfg = RelayConfig {
+        port_start,
+        port_end,
+        max_rooms_per_ip: 4,
+        room_timeout: Duration::from_secs(15),
+        peer_timeout: Duration::from_secs(15),
+        public_advertised_ip: Some(advertised_ip),
+        http_token: Some(secret_token.to_owned()),
+        ..RelayConfig::default()
+    };
+    let (addrs, relay_stop, relay_handle) = start_relay_with_http(relay_cfg).await;
+    let http_addr = addrs.http_addr.expect("HTTP listener must be bound");
+
+    // 1. /health works without token; /api/rooms rejects missing/invalid token; bad methods/paths rejected.
+    let (status, _, body) = http_request(
+        http_addr,
+        "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(body, r#"{"status":"ok"}"#);
+
+    let (status, _, _) = http_request(
+        http_addr,
+        "GET /api/rooms HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(status, 401);
+
+    let (status, _, _) = http_request(
+        http_addr,
+        "GET /api/rooms HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wrong\r\n\r\n",
+    )
+    .await;
+    assert_eq!(status, 401);
+
+    let (status, _, _) = http_request(
+        http_addr,
+        "POST /api/rooms HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(status, 405);
+
+    let (status, _, _) = http_request(
+        http_addr,
+        "GET /unknown HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(status, 404);
+
+    // 2. Start PRIVATE host (default: public_listing = false) -> must NEVER appear in /api/rooms.
+    let mut priv_cfg = HostConfig::new(addrs.control_addr.to_string());
+    priv_cfg.local_port = Some(mock_private.addr.port());
+    priv_cfg.copy_to_clipboard = false;
+    priv_cfg.detect_interval = Duration::from_millis(80);
+    priv_cfg.detect_probe_window = Duration::from_millis(200);
+    let (priv_stop, priv_stop_rx) = watch::channel(false);
+    let (priv_sess_tx, mut priv_sess_rx) = watch::channel(None);
+    let priv_handle = tokio::spawn(async move {
+        run_host(priv_cfg, priv_stop_rx, Some(priv_sess_tx))
+            .await
+            .unwrap();
+    });
+    let priv_session = wait_for_session(&mut priv_sess_rx).await;
+    assert!(!priv_session.public_listing);
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let bearer_req = format!(
+        "GET /api/rooms HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {secret_token}\r\n\r\n"
+    );
+    let (status, headers, body) = http_request(http_addr, &bearer_req).await;
+    assert_eq!(status, 200);
+    assert!(headers.contains("Content-Type: application/json; charset=utf-8"));
+    assert!(headers.contains("Cache-Control: no-store"));
+    assert!(body.contains(r#""mode":"live""#));
+    assert!(
+        body.contains(r#""rooms":[]"#),
+        "private room must never appear in /api/rooms, got: {body}"
+    );
+
+    // 3. Start PUBLIC host (--public) -> MUST appear in /api/rooms with accurate fields & advertised IP.
+    let mut pub_cfg = HostConfig::new(addrs.control_addr.to_string());
+    pub_cfg.local_port = Some(mock_public.addr.port());
+    pub_cfg.public_listing = true;
+    pub_cfg.copy_to_clipboard = false;
+    pub_cfg.detect_interval = Duration::from_millis(80);
+    pub_cfg.detect_probe_window = Duration::from_millis(200);
+    pub_cfg.meta_refresh_interval = Duration::from_secs(5);
+    let (pub_stop, pub_stop_rx) = watch::channel(false);
+    let (pub_sess_tx, mut pub_sess_rx) = watch::channel(None);
+    let pub_handle = tokio::spawn(async move {
+        run_host(pub_cfg, pub_stop_rx, Some(pub_sess_tx))
+            .await
+            .unwrap();
+    });
+    let pub_session = wait_for_session(&mut pub_sess_rx).await;
+    assert!(pub_session.public_listing);
+
+    // Poll briefly until RoomMeta UDP packet is processed by the relay.
+    let expected_id = format!(r#""id":"0x{:08x}""#, pub_session.tunnel_id);
+    let expected_addr = format!(r#""address":"{advertised_ip}:{}""#, pub_session.public_port);
+    let body_with_public = timeout(Duration::from_secs(3), async {
+        loop {
+            let (st, _, body) = http_request(http_addr, &bearer_req).await;
+            assert_eq!(st, 200);
+            if body.contains(&expected_id) {
+                return body;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    assert!(body_with_public.contains(&expected_addr));
+    assert!(body_with_public.contains(r#""worldName":"TestWorld""#));
+    assert!(body_with_public.contains(r#""hostName":"MockHost""#));
+    assert!(body_with_public.contains(r#""players":1"#));
+    assert!(body_with_public.contains(r#""maxPlayers":8"#));
+    assert!(body_with_public.contains(r#""passwordRequired":true"#));
+    assert!(body_with_public.contains(r#""gameVersion":"2.5.42.0""#));
+    assert!(body_with_public.contains(r#""gameMode":2"#));
+    assert!(body_with_public.contains(r#""uptimeSeconds":"#));
+    assert!(body_with_public.contains(r#""updatedAt":""#));
+    // Private room must still be absent.
+    let private_id = format!(r#""id":"0x{:08x}""#, priv_session.tunnel_id);
+    assert!(!body_with_public.contains(&private_id));
+
+    // X-Relay-Token header must also be accepted.
+    let x_token_req = format!(
+        "GET /api/rooms HTTP/1.1\r\nHost: localhost\r\nX-Relay-Token: {secret_token}\r\n\r\n"
+    );
+    let (status, _, x_body) = http_request(http_addr, &x_token_req).await;
+    assert_eq!(status, 200);
+    assert!(x_body.contains(&expected_id));
+
+    // 4. Stop PUBLIC host -> Unregister immediately removes room from /api/rooms.
+    let _ = pub_stop.send(true);
+    let _ = timeout(Duration::from_secs(3), pub_handle).await.unwrap();
+
+    let body_after_close = timeout(Duration::from_secs(2), async {
+        loop {
+            let (st, _, body) = http_request(http_addr, &bearer_req).await;
+            assert_eq!(st, 200);
+            if body.contains(r#""rooms":[]"#) {
+                return body;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!body_after_close.contains(&expected_id));
+
+    let _ = priv_stop.send(true);
+    let _ = timeout(Duration::from_secs(3), priv_handle).await.unwrap();
+    let _ = relay_stop.send(true);
+    let _ = timeout(Duration::from_secs(3), relay_handle).await.unwrap();
+    mock_private.stop().await;
+    mock_public.stop().await;
+}
+
+#[tokio::test]
+async fn public_room_unpublishes_after_three_failed_local_probes_without_dropping_tunnel() {
+    let mock = MockSc25Server::start().await;
+    let mock_port = mock.addr.port();
+    let (port_start, port_end) = pick_free_port_range(2).await;
+
+    let relay_cfg = RelayConfig {
+        port_start,
+        port_end,
+        room_timeout: Duration::from_secs(15),
+        peer_timeout: Duration::from_secs(15),
+        meta_timeout: Duration::from_secs(15),
+        public_advertised_ip: Some(Ipv4Addr::LOCALHOST),
+        ..RelayConfig::default()
+    };
+    let (addrs, relay_stop, relay_handle) = start_relay_with_http(relay_cfg).await;
+    let http_addr = addrs.http_addr.unwrap();
+
+    let mut host_cfg = HostConfig::new(addrs.control_addr.to_string());
+    host_cfg.local_port = Some(mock_port);
+    host_cfg.public_listing = true;
+    host_cfg.copy_to_clipboard = false;
+    host_cfg.detect_interval = Duration::from_millis(50);
+    host_cfg.detect_probe_window = Duration::from_millis(150);
+    host_cfg.meta_refresh_interval = Duration::from_millis(80);
+    host_cfg.meta_probe_timeout = Duration::from_millis(60);
+    host_cfg.meta_fail_threshold = 3;
+
+    let (host_stop, host_stop_rx) = watch::channel(false);
+    let (sess_tx, mut sess_rx) = watch::channel(None);
+    let host_handle = tokio::spawn(async move {
+        run_host(host_cfg, host_stop_rx, Some(sess_tx))
+            .await
+            .unwrap();
+    });
+    let session = wait_for_session(&mut sess_rx).await;
+
+    let req = "GET /api/rooms HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    let expected_id = format!(r#""id":"0x{:08x}""#, session.tunnel_id);
+
+    // Wait until published
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let (st, _, body) = http_request(http_addr, req).await;
+            assert_eq!(st, 200);
+            if body.contains(&expected_id) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Stop the local mock world -> after 3 failed local probes, host sends RoomMeta(is_public=false)
+    // and room disappears from /api/rooms while host session remains open.
+    mock.stop().await;
+
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let (st, _, body) = http_request(http_addr, req).await;
+            assert_eq!(st, 200);
+            if body.contains(r#""rooms":[]"#) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Tunnel session itself must still be alive (not dropped).
+    assert!(sess_rx.borrow().is_some());
+
+    let _ = host_stop.send(true);
+    let _ = timeout(Duration::from_secs(3), host_handle).await.unwrap();
+    let _ = relay_stop.send(true);
+    let _ = timeout(Duration::from_secs(3), relay_handle).await.unwrap();
 }

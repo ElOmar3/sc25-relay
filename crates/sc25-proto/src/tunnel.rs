@@ -9,7 +9,7 @@
 //! ------  ----  -------------------------------------------------------
 //! 0..2     2 B  magic      = "S2" (0x53, 0x32)
 //! 2        1 B  version    = 0x01
-//! 3        1 B  msg_type   = 1..=8
+//! 3        1 B  msg_type   = 1..=9
 //! 4..8     4 B  tunnel_id  = u32 BE (0 for Register / RegisterReject)
 //! 8..16    8 B  token      = u64 BE (0 for Register / RegisterReject; session auth token)
 //! ```
@@ -23,6 +23,7 @@
 //! - `RegisterReject (6)` : `[reason: u8]` (total 17 B)
 //! - `KeepAliveAck (7)`   : `[timestamp_ms: u64 BE]` (total 24 B)
 //! - `Unregister (8)`     : empty body (total 16 B)
+//! - `RoomMeta (9)`       : `[is_public: u8 (0|1)][raw SCSI payload (<= 512 B)...]` (17 B framing + payload)
 //!
 //! # MTU Budget
 //!
@@ -32,7 +33,7 @@
 //! and avoids IP fragmentation on both IPv4 and IPv6 links.
 
 use crate::error::TunnelError;
-use crate::sc25::COMMS_MAX_PACKET_SIZE;
+use crate::sc25::{COMMS_MAX_PACKET_SIZE, SCSI_MAX_BLOCK_LEN};
 
 /// 2-byte ASCII magic identifying SC25 tunnel datagrams (`"S2"`).
 pub const MAGIC: [u8; 2] = *b"S2";
@@ -57,6 +58,10 @@ pub const KEEP_ALIVE_ACK_LEN: usize = HEADER_LEN + 8;
 pub const UNREGISTER_LEN: usize = HEADER_LEN;
 /// Exact wire length of `PeerExpired`.
 pub const PEER_EXPIRED_LEN: usize = HEADER_LEN + 2;
+/// Framing size in bytes for `RoomMeta` packets (`16 B` header + `1 B` `is_public` flag).
+pub const ROOM_META_HEADER_LEN: usize = HEADER_LEN + 1;
+/// Hard upper bound on `raw_scsi` bytes inside `RoomMeta` (`<= 512 B`).
+pub const MAX_ROOM_META_SCSI_LEN: usize = SCSI_MAX_BLOCK_LEN;
 
 /// Maximum encapsulated payload size that stays within IPv6 minimum MTU (1280 B) without fragmentation:
 /// `1280 - 40 (IPv6) - 8 (UDP) - 18 (Data header) = 1214 B`.
@@ -102,6 +107,8 @@ const _: () = {
     assert!(COMMS_MAX_PACKET_SIZE <= MTU_SAFE_PAYLOAD_LEN);
     assert!(MTU_SAFE_PAYLOAD_LEN <= MAX_GAME_DATAGRAM_LEN);
     assert!(MAX_GAME_DATAGRAM_LEN <= MAX_DATA_PAYLOAD_LEN);
+    assert!(MAX_ROOM_META_SCSI_LEN == 512);
+    assert!(ROOM_META_HEADER_LEN + MAX_ROOM_META_SCSI_LEN <= MAX_TUNNEL_DATAGRAM_LEN);
 };
 
 /// Tunnel message type discriminator byte (header offset 3).
@@ -116,6 +123,7 @@ pub enum MsgType {
     RegisterReject = 6,
     KeepAliveAck = 7,
     Unregister = 8,
+    RoomMeta = 9,
 }
 
 impl TryFrom<u8> for MsgType {
@@ -131,6 +139,7 @@ impl TryFrom<u8> for MsgType {
             6 => Ok(Self::RegisterReject),
             7 => Ok(Self::KeepAliveAck),
             8 => Ok(Self::Unregister),
+            9 => Ok(Self::RoomMeta),
             other => Err(TunnelError::UnknownMessageType(other)),
         }
     }
@@ -181,6 +190,13 @@ pub enum TunnelMessage<'a> {
         token: u64,
         peer_id: u16,
     },
+    /// Optional opt-in room directory metadata update sent by the host agent to the relay.
+    RoomMeta {
+        tunnel_id: u32,
+        token: u64,
+        is_public: bool,
+        raw_scsi: &'a [u8],
+    },
 }
 
 impl<'a> TunnelMessage<'a> {
@@ -196,6 +212,7 @@ impl<'a> TunnelMessage<'a> {
             Self::Unregister { .. } => UNREGISTER_LEN,
             Self::Data { payload, .. } => DATA_HEADER_LEN + payload.len(),
             Self::PeerExpired { .. } => PEER_EXPIRED_LEN,
+            Self::RoomMeta { raw_scsi, .. } => ROOM_META_HEADER_LEN + raw_scsi.len(),
         }
     }
 
@@ -211,6 +228,7 @@ impl<'a> TunnelMessage<'a> {
             Self::Unregister { .. } => MsgType::Unregister,
             Self::Data { .. } => MsgType::Data,
             Self::PeerExpired { .. } => MsgType::PeerExpired,
+            Self::RoomMeta { .. } => MsgType::RoomMeta,
         }
     }
 
@@ -224,15 +242,8 @@ impl<'a> TunnelMessage<'a> {
     /// Encodes the message into a reusable `Vec<u8>`, clearing previous contents without
     /// reallocating when capacity is already sufficient.
     pub fn encode_to_vec(&self, out: &mut Vec<u8>) -> Result<usize, TunnelError> {
+        validate_payload_bounds(self)?;
         let len = self.encoded_len();
-        if let Self::Data { payload, .. } = self {
-            if payload.len() > MAX_DATA_PAYLOAD_LEN {
-                return Err(TunnelError::PayloadTooLarge {
-                    actual: payload.len(),
-                    max: MAX_DATA_PAYLOAD_LEN,
-                });
-            }
-        }
         out.clear();
         out.resize(len, 0);
         encode(self, out.as_mut_slice())
@@ -244,16 +255,27 @@ impl<'a> TunnelMessage<'a> {
     }
 }
 
-/// Encodes a [`TunnelMessage`] directly into `buf` without heap allocation.
-pub fn encode(msg: &TunnelMessage<'_>, buf: &mut [u8]) -> Result<usize, TunnelError> {
-    if let TunnelMessage::Data { payload, .. } = msg {
-        if payload.len() > MAX_DATA_PAYLOAD_LEN {
-            return Err(TunnelError::PayloadTooLarge {
+fn validate_payload_bounds(msg: &TunnelMessage<'_>) -> Result<(), TunnelError> {
+    match msg {
+        TunnelMessage::Data { payload, .. } if payload.len() > MAX_DATA_PAYLOAD_LEN => {
+            Err(TunnelError::PayloadTooLarge {
                 actual: payload.len(),
                 max: MAX_DATA_PAYLOAD_LEN,
-            });
+            })
         }
+        TunnelMessage::RoomMeta { raw_scsi, .. } if raw_scsi.len() > MAX_ROOM_META_SCSI_LEN => {
+            Err(TunnelError::PayloadTooLarge {
+                actual: raw_scsi.len(),
+                max: MAX_ROOM_META_SCSI_LEN,
+            })
+        }
+        _ => Ok(()),
     }
+}
+
+/// Encodes a [`TunnelMessage`] directly into `buf` without heap allocation.
+pub fn encode(msg: &TunnelMessage<'_>, buf: &mut [u8]) -> Result<usize, TunnelError> {
+    validate_payload_bounds(msg)?;
 
     let required = msg.encoded_len();
     if buf.len() < required {
@@ -279,6 +301,9 @@ pub fn encode(msg: &TunnelMessage<'_>, buf: &mut [u8]) -> Result<usize, TunnelEr
             tunnel_id, token, ..
         }
         | TunnelMessage::PeerExpired {
+            tunnel_id, token, ..
+        }
+        | TunnelMessage::RoomMeta {
             tunnel_id, token, ..
         } => (tunnel_id, token),
     };
@@ -312,6 +337,15 @@ pub fn encode(msg: &TunnelMessage<'_>, buf: &mut [u8]) -> Result<usize, TunnelEr
         }
         TunnelMessage::PeerExpired { peer_id, .. } => {
             buf[16..18].copy_from_slice(&peer_id.to_be_bytes());
+        }
+        TunnelMessage::RoomMeta {
+            is_public,
+            raw_scsi,
+            ..
+        } => {
+            buf[16] = u8::from(is_public);
+            buf[ROOM_META_HEADER_LEN..ROOM_META_HEADER_LEN + raw_scsi.len()]
+                .copy_from_slice(raw_scsi);
         }
     }
 
@@ -419,6 +453,32 @@ pub fn decode(buf: &[u8]) -> Result<TunnelMessage<'_>, TunnelError> {
                 peer_id,
             })
         }
+        MsgType::RoomMeta => {
+            if buf.len() < ROOM_META_HEADER_LEN {
+                return Err(TunnelError::Truncated {
+                    expected: ROOM_META_HEADER_LEN,
+                    available: buf.len(),
+                });
+            }
+            let is_public = match buf[16] {
+                0 => false,
+                1 => true,
+                other => return Err(TunnelError::InvalidFlag(other)),
+            };
+            let raw_scsi = &buf[ROOM_META_HEADER_LEN..];
+            if raw_scsi.len() > MAX_ROOM_META_SCSI_LEN {
+                return Err(TunnelError::PayloadTooLarge {
+                    actual: raw_scsi.len(),
+                    max: MAX_ROOM_META_SCSI_LEN,
+                });
+            }
+            Ok(TunnelMessage::RoomMeta {
+                tunnel_id,
+                token,
+                is_public,
+                raw_scsi,
+            })
+        }
     }
 }
 
@@ -489,6 +549,18 @@ mod tests {
                 tunnel_id: 7,
                 token: 0x1122_3344_5566_7788,
                 peer_id: 513,
+            },
+            TunnelMessage::RoomMeta {
+                tunnel_id: 7,
+                token: 0x1122_3344_5566_7788,
+                is_public: true,
+                raw_scsi: &scdq,
+            },
+            TunnelMessage::RoomMeta {
+                tunnel_id: 7,
+                token: 0x1122_3344_5566_7788,
+                is_public: false,
+                raw_scsi: &[],
             },
         ];
 
@@ -718,6 +790,66 @@ mod tests {
             Err(TunnelError::PayloadTooLarge {
                 actual: MAX_DATA_PAYLOAD_LEN + 1,
                 max: MAX_DATA_PAYLOAD_LEN,
+            })
+        );
+    }
+
+    #[test]
+    fn room_meta_bounds_invalid_flag_and_truncation() {
+        let exact_max = [0x42_u8; MAX_ROOM_META_SCSI_LEN];
+        let mut wire = [0u8; ROOM_META_HEADER_LEN + MAX_ROOM_META_SCSI_LEN + 4];
+        let msg = TunnelMessage::RoomMeta {
+            tunnel_id: 0x1234_5678,
+            token: 0xDEAD_BEEF_CAFE_BABE,
+            is_public: true,
+            raw_scsi: &exact_max,
+        };
+        let written = encode(&msg, &mut wire).unwrap();
+        assert_eq!(written, ROOM_META_HEADER_LEN + MAX_ROOM_META_SCSI_LEN);
+        assert_eq!(decode(&wire[..written]).unwrap(), msg);
+
+        // Truncated right before is_public flag byte
+        assert_eq!(
+            decode(&wire[..HEADER_LEN]),
+            Err(TunnelError::Truncated {
+                expected: ROOM_META_HEADER_LEN,
+                available: HEADER_LEN,
+            })
+        );
+
+        // Invalid boolean flag byte (> 1)
+        let mut bad_flag = wire[..ROOM_META_HEADER_LEN].to_vec();
+        bad_flag[16] = 2;
+        assert_eq!(decode(&bad_flag), Err(TunnelError::InvalidFlag(2)));
+
+        // Oversized raw_scsi on encode and decode
+        let oversized = vec![0x99_u8; MAX_ROOM_META_SCSI_LEN + 1];
+        let mut big_buf = vec![0u8; ROOM_META_HEADER_LEN + oversized.len()];
+        assert_eq!(
+            encode(
+                &TunnelMessage::RoomMeta {
+                    tunnel_id: 1,
+                    token: 2,
+                    is_public: true,
+                    raw_scsi: &oversized,
+                },
+                &mut big_buf
+            ),
+            Err(TunnelError::PayloadTooLarge {
+                actual: MAX_ROOM_META_SCSI_LEN + 1,
+                max: MAX_ROOM_META_SCSI_LEN,
+            })
+        );
+
+        big_buf[0..2].copy_from_slice(&MAGIC);
+        big_buf[2] = PROTOCOL_VERSION;
+        big_buf[3] = MsgType::RoomMeta as u8;
+        big_buf[16] = 1;
+        assert_eq!(
+            decode(&big_buf),
+            Err(TunnelError::PayloadTooLarge {
+                actual: MAX_ROOM_META_SCSI_LEN + 1,
+                max: MAX_ROOM_META_SCSI_LEN,
             })
         );
     }

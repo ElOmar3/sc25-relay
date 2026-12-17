@@ -23,7 +23,8 @@ use sc25_proto::sc25::{
     build_scdq, parse_scsi, DiscoveryFlag, ServerInfo, PORT_SCAN_END, PORT_SCAN_START,
 };
 use sc25_proto::tunnel::{
-    reject_reason_str, TunnelMessage, MAX_GAME_DATAGRAM_LEN, MAX_TUNNEL_DATAGRAM_LEN,
+    reject_reason_str, TunnelMessage, MAX_GAME_DATAGRAM_LEN, MAX_ROOM_META_SCSI_LEN,
+    MAX_TUNNEL_DATAGRAM_LEN,
 };
 use tokio::net::{lookup_host, UdpSocket};
 use tokio::sync::watch;
@@ -33,6 +34,8 @@ use tokio::task::JoinHandle;
 pub const DEFAULT_RELAY_ADDR: &str = "relay.laniatek.online:40199";
 /// Environment variable name to override the default relay control endpoint.
 pub const RELAY_ENV_VAR: &str = "SC25_RELAY";
+/// Environment variable name to opt into publishing the room in the public directory (`SC25_PUBLIC=1`).
+pub const PUBLIC_ENV_VAR: &str = "SC25_PUBLIC";
 /// Interval between local Survivalcraft 2.5 discovery scans during autodetection.
 pub const DEFAULT_DETECT_INTERVAL: Duration = Duration::from_secs(2);
 /// Probe listen window per discovery scan iteration.
@@ -41,6 +44,12 @@ pub const DEFAULT_DETECT_PROBE_WINDOW: Duration = Duration::from_millis(500);
 pub const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 /// Number of consecutive missed `KeepAliveAck`s before automatically re-registering.
 pub const DEFAULT_KEEPALIVE_MISS_THRESHOLD: u32 = 3;
+/// Default interval between local `SCSI` probes when `--public` is enabled.
+pub const DEFAULT_META_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
+/// Timeout for each periodic local `SCSI` metadata probe when `--public` is enabled.
+pub const DEFAULT_META_PROBE_TIMEOUT: Duration = Duration::from_millis(800);
+/// Consecutive failed local `SCSI` probes before temporarily unpublishing a public room.
+pub const DEFAULT_META_FAIL_THRESHOLD: u32 = 3;
 /// Default local peer socket inactivity timeout (slightly longer than relay's 90 s default).
 pub const DEFAULT_LOCAL_PEER_TIMEOUT: Duration = Duration::from_secs(105);
 /// Initial retry backoff while awaiting `RegisterAck`.
@@ -63,6 +72,8 @@ pub struct HostConfig {
     pub no_wait: bool,
     /// Copy the assigned `IPv4:PORT` address to the Windows clipboard upon registration.
     pub copy_to_clipboard: bool,
+    /// Opt-in flag to publish this room's sanitized `SCSI` metadata to the relay's public directory.
+    pub public_listing: bool,
     /// Interval between autodetection scans.
     pub detect_interval: Duration,
     /// Timeout per single discovery probe window.
@@ -71,6 +82,12 @@ pub struct HostConfig {
     pub keepalive_interval: Duration,
     /// Consecutive missed `KeepAliveAck`s before re-registering.
     pub keepalive_miss_threshold: u32,
+    /// Interval between local `SCSI` metadata refreshes when `public_listing` is enabled.
+    pub meta_refresh_interval: Duration,
+    /// Timeout per local `SCSI` metadata probe when `public_listing` is enabled.
+    pub meta_probe_timeout: Duration,
+    /// Consecutive failed local `SCSI` probes before temporarily hiding the room from the directory.
+    pub meta_fail_threshold: u32,
     /// Local inactivity timeout after which a peer's local UDP socket is closed.
     pub local_peer_timeout: Duration,
     /// Initial backoff while registering with the relay.
@@ -87,10 +104,14 @@ impl HostConfig {
             local_port: None,
             no_wait: false,
             copy_to_clipboard: true,
+            public_listing: false,
             detect_interval: DEFAULT_DETECT_INTERVAL,
             detect_probe_window: DEFAULT_DETECT_PROBE_WINDOW,
             keepalive_interval: DEFAULT_KEEPALIVE_INTERVAL,
             keepalive_miss_threshold: DEFAULT_KEEPALIVE_MISS_THRESHOLD,
+            meta_refresh_interval: DEFAULT_META_REFRESH_INTERVAL,
+            meta_probe_timeout: DEFAULT_META_PROBE_TIMEOUT,
+            meta_fail_threshold: DEFAULT_META_FAIL_THRESHOLD,
             local_peer_timeout: DEFAULT_LOCAL_PEER_TIMEOUT,
             register_retry_initial: DEFAULT_REGISTER_RETRY_INITIAL,
             register_retry_max: DEFAULT_REGISTER_RETRY_MAX,
@@ -115,6 +136,15 @@ impl HostConfig {
         }
         if self.keepalive_miss_threshold == 0 {
             return Err(String::from("keepalive_miss_threshold must be > 0"));
+        }
+        if self.meta_refresh_interval.is_zero() {
+            return Err(String::from("meta_refresh_interval must be > 0"));
+        }
+        if self.meta_probe_timeout.is_zero() {
+            return Err(String::from("meta_probe_timeout must be > 0"));
+        }
+        if self.meta_fail_threshold == 0 {
+            return Err(String::from("meta_fail_threshold must be > 0"));
         }
         if self.local_peer_timeout.is_zero() {
             return Err(String::from("local_peer_timeout must be > 0"));
@@ -144,6 +174,7 @@ pub struct HostSessionInfo {
     pub public_addr: SocketAddr,
     pub public_port: u16,
     pub local_port: u16,
+    pub public_listing: bool,
     pub server_info: Option<ServerInfo>,
 }
 
@@ -160,23 +191,37 @@ pub fn print_usage() {
     );
     println!("    --local-port <U16>          Local Survivalcraft 2.5 UDP port (default: auto-scan 40200..=40209)");
     println!("    --no-wait                   Open tunnel immediately without waiting for local SCSI (requires --local-port)");
+    println!(
+        "    --public                    Publish this room in the public directory (or set {PUBLIC_ENV_VAR}=1; private by default)"
+    );
     println!("    --no-clipboard              Disable automatic clipboard copy of Server Address on Windows");
     println!("    --pause-on-exit             Wait for Enter before closing the console window");
     println!("    -h, --help                  Show this help message");
 }
 
 /// Parses command-line arguments (without argv[0]) into [`CliOptions`], reading `SC25_RELAY`
-/// from the process environment if `--relay` is not explicitly provided.
+/// and `SC25_PUBLIC` from the process environment when CLI flags are omitted.
 pub fn parse_args(args: &[String]) -> Result<CliOptions, String> {
     let env_relay = std::env::var(RELAY_ENV_VAR).ok();
-    parse_args_with_env(args, env_relay.as_deref())
+    let env_public = std::env::var(PUBLIC_ENV_VAR).ok();
+    parse_args_with_envs(args, env_relay.as_deref(), env_public.as_deref())
 }
 
 /// Parses command-line arguments with an explicit optional `SC25_RELAY` environment value.
 pub fn parse_args_with_env(args: &[String], env_relay: Option<&str>) -> Result<CliOptions, String> {
+    parse_args_with_envs(args, env_relay, None)
+}
+
+/// Parses command-line arguments with explicit optional `SC25_RELAY` and `SC25_PUBLIC` values.
+pub fn parse_args_with_envs(
+    args: &[String],
+    env_relay: Option<&str>,
+    env_public: Option<&str>,
+) -> Result<CliOptions, String> {
     let mut relay: Option<String> = None;
     let mut local_port: Option<u16> = None;
     let mut no_wait = false;
+    let mut public_flag = false;
     let mut no_clipboard = false;
     let mut pause_on_exit = false;
     let mut show_help = false;
@@ -190,6 +235,9 @@ pub fn parse_args_with_env(args: &[String], env_relay: Option<&str>) -> Result<C
             }
             "--no-wait" => {
                 no_wait = true;
+            }
+            "--public" => {
+                public_flag = true;
             }
             "--no-clipboard" => {
                 no_clipboard = true;
@@ -240,9 +288,12 @@ pub fn parse_args_with_env(args: &[String], env_relay: Option<&str>) -> Result<C
         },
     };
 
+    let public_listing = public_flag || parse_env_bool(env_public);
+
     let mut config = HostConfig::new(relay_str);
     config.local_port = local_port;
     config.no_wait = no_wait;
+    config.public_listing = public_listing;
     config.copy_to_clipboard = !no_clipboard;
     config.validate()?;
 
@@ -251,6 +302,16 @@ pub fn parse_args_with_env(args: &[String], env_relay: Option<&str>) -> Result<C
         show_help: false,
         pause_on_exit,
     })
+}
+
+fn parse_env_bool(value: Option<&str>) -> bool {
+    let Some(raw) = value else {
+        return false;
+    };
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
 }
 
 fn parse_port_arg(raw: &str) -> Result<u16, String> {
@@ -308,7 +369,7 @@ pub async fn run_host(
     let relay_addr = resolve_relay_addr(&config.relay).await?;
     println!("[host] relay resolved: {} -> {relay_addr}", config.relay);
 
-    let (local_port, server_info) =
+    let (local_port, server_info, mut initial_raw_scsi) =
         match detect_or_wait_local_world(&config, &mut shutdown_rx).await? {
             Some(found) => found,
             None => {
@@ -345,6 +406,7 @@ pub async fn run_host(
             public_addr,
             public_port,
             local_port,
+            public_listing: config.public_listing,
             server_info: server_info.clone(),
         };
 
@@ -361,12 +423,14 @@ pub async fn run_host(
             let _ = tx.send(Some(info));
         }
 
+        let session_initial_scsi = initial_raw_scsi.take();
         let outcome = run_active_session(
             &relay_sock,
             relay_addr,
             local_target,
             tunnel_id,
             token,
+            session_initial_scsi,
             &config,
             &mut shutdown_rx,
         )
@@ -399,13 +463,13 @@ enum SessionOutcome {
 async fn detect_or_wait_local_world(
     config: &HostConfig,
     shutdown_rx: &mut watch::Receiver<bool>,
-) -> io::Result<Option<(u16, Option<ServerInfo>)>> {
+) -> io::Result<Option<(u16, Option<ServerInfo>, Option<Vec<u8>>)>> {
     if config.no_wait {
         if let Some(port) = config.local_port {
             println!(
                 "[host] --no-wait enabled; forwarding directly to 127.0.0.1:{port} without prior SCSI check."
             );
-            return Ok(Some((port, None)));
+            return Ok(Some((port, None, None)));
         }
     }
 
@@ -431,7 +495,7 @@ async fn detect_or_wait_local_world(
             return Ok(None);
         }
 
-        if let Some((port, info)) =
+        if let Some((port, info, raw_scsi)) =
             probe_local_ports(&ports, config.detect_probe_window, shutdown_rx).await?
         {
             println!(
@@ -442,7 +506,7 @@ async fn detect_or_wait_local_world(
                 info.max_players,
                 if info.password_required() { "yes" } else { "no" }
             );
-            return Ok(Some((port, Some(info))));
+            return Ok(Some((port, Some(info), Some(raw_scsi))));
         }
 
         if *shutdown_rx.borrow() {
@@ -465,7 +529,7 @@ async fn probe_local_ports(
     ports: &[u16],
     window: Duration,
     shutdown_rx: &mut watch::Receiver<bool>,
-) -> io::Result<Option<(u16, ServerInfo)>> {
+) -> io::Result<Option<(u16, ServerInfo, Vec<u8>)>> {
     let sock = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await?;
     let echo_time = current_unix_secs_f64();
     let scdq = build_scdq(DiscoveryFlag::Directed, echo_time)
@@ -504,7 +568,7 @@ async fn probe_local_ports(
                             continue;
                         }
                         if let Ok(info) = parse_scsi(&recv_buf[..len]) {
-                            return Ok(Some((src.port(), info)));
+                            return Ok(Some((src.port(), info, recv_buf[..len].to_vec())));
                         }
                     }
                     Err(err) if is_ignorable_udp_error(&err) => continue,
@@ -620,17 +684,35 @@ struct PeerSocketHandle {
     join_handle: JoinHandle<()>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_active_session(
     relay_sock: &Arc<UdpSocket>,
     relay_addr: SocketAddr,
     local_target: SocketAddr,
     tunnel_id: u32,
     token: u64,
+    initial_raw_scsi: Option<Vec<u8>>,
     config: &HostConfig,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> io::Result<SessionOutcome> {
     let session_start = Instant::now();
     let mut peers: HashMap<u16, PeerSocketHandle> = HashMap::new();
+
+    let meta_task = if config.public_listing {
+        Some(spawn_public_meta_task(
+            Arc::clone(relay_sock),
+            relay_addr,
+            local_target,
+            tunnel_id,
+            token,
+            initial_raw_scsi,
+            config.meta_refresh_interval,
+            config.meta_probe_timeout,
+            config.meta_fail_threshold,
+        ))
+    } else {
+        None
+    };
 
     let mut keepalive_tick = tokio::time::interval(config.keepalive_interval);
     keepalive_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -813,6 +895,10 @@ async fn run_active_session(
                     Err(err) if is_ignorable_udp_error(&err) => continue,
                     Err(err) => {
                         eprintln!("[host] fatal relay socket error: {err}");
+                        if let Some((stop_tx, handle)) = meta_task {
+                            let _ = stop_tx.send(true);
+                            let _ = handle.await;
+                        }
                         close_all_peers(&mut peers).await;
                         return Err(err);
                     }
@@ -821,8 +907,155 @@ async fn run_active_session(
         }
     };
 
+    if let Some((stop_tx, handle)) = meta_task {
+        let _ = stop_tx.send(true);
+        let _ = handle.await;
+    }
     close_all_peers(&mut peers).await;
     Ok(outcome)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_public_meta_task(
+    relay_sock: Arc<UdpSocket>,
+    relay_addr: SocketAddr,
+    local_target: SocketAddr,
+    tunnel_id: u32,
+    token: u64,
+    initial_raw_scsi: Option<Vec<u8>>,
+    refresh_interval: Duration,
+    probe_timeout: Duration,
+    fail_threshold: u32,
+) -> (watch::Sender<bool>, JoinHandle<()>) {
+    let (stop_tx, mut stop_rx) = watch::channel(false);
+
+    let handle = tokio::spawn(async move {
+        let mut send_buf = [0u8; MAX_TUNNEL_DATAGRAM_LEN];
+        let mut is_published = false;
+        let mut consecutive_failures: u32 = 0;
+
+        // Publish immediately upon session start (using already-captured SCSI or a fresh probe).
+        let first_scsi = match initial_raw_scsi {
+            Some(raw) if raw.len() <= MAX_ROOM_META_SCSI_LEN && parse_scsi(&raw).is_ok() => {
+                Some(raw)
+            }
+            _ => probe_single_local_scsi(local_target, probe_timeout, &mut stop_rx).await,
+        };
+
+        if let Some(raw_scsi) = first_scsi {
+            send_room_meta(
+                &relay_sock,
+                relay_addr,
+                tunnel_id,
+                token,
+                true,
+                &raw_scsi,
+                &mut send_buf,
+            )
+            .await;
+            is_published = true;
+        }
+
+        let mut tick = tokio::time::interval(refresh_interval);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tick.tick().await;
+
+        loop {
+            if *stop_rx.borrow() {
+                break;
+            }
+
+            tokio::select! {
+                biased;
+                changed = stop_rx.changed() => {
+                    if changed.is_err() || *stop_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = tick.tick() => {
+                    if *stop_rx.borrow() {
+                        break;
+                    }
+
+                    if let Some(raw_scsi) =
+                        probe_single_local_scsi(local_target, probe_timeout, &mut stop_rx).await
+                    {
+                        consecutive_failures = 0;
+                        send_room_meta(
+                            &relay_sock,
+                            relay_addr,
+                            tunnel_id,
+                            token,
+                            true,
+                            &raw_scsi,
+                            &mut send_buf,
+                        )
+                        .await;
+                        if !is_published {
+                            is_published = true;
+                            println!("[host] sala publicada nuevamente en el directorio publico.");
+                        }
+                    } else if !*stop_rx.borrow() {
+                        consecutive_failures = consecutive_failures.saturating_add(1);
+                        if consecutive_failures >= fail_threshold && is_published {
+                            send_room_meta(
+                                &relay_sock,
+                                relay_addr,
+                                tunnel_id,
+                                token,
+                                false,
+                                &[],
+                                &mut send_buf,
+                            )
+                            .await;
+                            is_published = false;
+                            println!(
+                                "[host] aviso: mundo local sin respuesta tras {consecutive_failures} sondeos; sala retirada temporalmente del directorio publico."
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    (stop_tx, handle)
+}
+
+async fn probe_single_local_scsi(
+    local_target: SocketAddr,
+    timeout_window: Duration,
+    stop_rx: &mut watch::Receiver<bool>,
+) -> Option<Vec<u8>> {
+    let ports = [local_target.port()];
+    match probe_local_ports(&ports, timeout_window, stop_rx).await {
+        Ok(Some((_, _, raw_scsi))) if raw_scsi.len() <= MAX_ROOM_META_SCSI_LEN => Some(raw_scsi),
+        _ => None,
+    }
+}
+
+async fn send_room_meta(
+    relay_sock: &UdpSocket,
+    relay_addr: SocketAddr,
+    tunnel_id: u32,
+    token: u64,
+    is_public: bool,
+    raw_scsi: &[u8],
+    send_buf: &mut [u8; MAX_TUNNEL_DATAGRAM_LEN],
+) {
+    let msg = TunnelMessage::RoomMeta {
+        tunnel_id,
+        token,
+        is_public,
+        raw_scsi,
+    };
+    if let Ok(n) = msg.encode(send_buf) {
+        if let Err(err) = relay_sock.send_to(&send_buf[..n], relay_addr).await {
+            if !is_ignorable_udp_error(&err) {
+                eprintln!("[host] warning: RoomMeta send failed: {err}");
+            }
+        }
+    }
 }
 
 /// Derives a dedicated IPv4 loopback address inside `127.0.1.1..=127.0.254.254` for a `peer_id`,
@@ -1023,6 +1256,11 @@ fn print_tunnel_banner(info: &HostSessionInfo, copied_to_clipboard: bool) {
     println!("  Mundo local  : 127.0.0.1:{}", info.local_port);
     println!("  Relay        : {}", info.relay_addr);
     println!("  Tunnel ID    : 0x{:08x}", info.tunnel_id);
+    if info.public_listing {
+        println!("  Visibilidad  : Publica (visible en sc25-web.pages.dev)");
+    } else {
+        println!("  Visibilidad  : Privada (solo quienes tengan la direccion)");
+    }
     if let Some(ref world) = info.server_info {
         println!("  Mundo        : {}", world.instance_name);
         println!("  Anfitrion    : {}", world.host_name);
@@ -1091,26 +1329,33 @@ mod tests {
         assert_eq!(opts_default.config.relay, DEFAULT_RELAY_ADDR);
         assert_eq!(opts_default.config.local_port, None);
         assert!(!opts_default.config.no_wait);
+        assert!(!opts_default.config.public_listing);
         assert!(opts_default.config.copy_to_clipboard);
 
-        // SC25_RELAY env var overrides default
-        let opts_env = parse_args_with_env(&[], Some("198.51.100.5:40199")).unwrap();
+        // SC25_RELAY and SC25_PUBLIC env vars override defaults
+        let opts_env = parse_args_with_envs(&[], Some("198.51.100.5:40199"), Some("1")).unwrap();
         assert_eq!(opts_env.config.relay, "198.51.100.5:40199");
+        assert!(opts_env.config.public_listing);
 
-        // Explicit --relay overrides SC25_RELAY env var
+        let opts_env_off = parse_args_with_envs(&[], None, Some("0")).unwrap();
+        assert!(!opts_env_off.config.public_listing);
+
+        // Explicit --relay and --public override env vars
         let args: Vec<String> = [
             "--relay",
             "127.0.0.1:40199",
+            "--public",
             "--no-clipboard",
             "--pause-on-exit",
         ]
         .into_iter()
         .map(String::from)
         .collect();
-        let opts = parse_args_with_env(&args, Some("198.51.100.5:40199")).unwrap();
+        let opts = parse_args_with_envs(&args, Some("198.51.100.5:40199"), Some("0")).unwrap();
         assert!(!opts.show_help);
         assert!(opts.pause_on_exit);
         assert_eq!(opts.config.relay, "127.0.0.1:40199");
+        assert!(opts.config.public_listing);
         assert!(!opts.config.copy_to_clipboard);
 
         let args2: Vec<String> = [

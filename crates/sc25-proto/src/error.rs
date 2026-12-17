@@ -103,8 +103,10 @@ pub enum TunnelError {
     UnknownMessageType(u8),
     /// Fixed-length control message had unexpected trailing bytes.
     TrailingBytes { expected: usize, actual: usize },
-    /// `Data` payload exceeded the maximum allowed payload size.
+    /// `Data` or `RoomMeta` payload exceeded the maximum allowed payload size.
     PayloadTooLarge { actual: usize, max: usize },
+    /// Control message boolean/flag byte had an invalid value.
+    InvalidFlag(u8),
     /// Caller-supplied output buffer is too small to encode the message.
     BufferTooSmall { required: usize, available: usize },
 }
@@ -131,7 +133,10 @@ impl fmt::Display for TunnelError {
                 "unexpected trailing bytes in tunnel control packet: expected {expected} bytes, got {actual}"
             ),
             Self::PayloadTooLarge { actual, max } => {
-                write!(f, "tunnel data payload too large: {actual} bytes (max {max})")
+                write!(f, "tunnel payload too large: {actual} bytes (max {max})")
+            }
+            Self::InvalidFlag(flag) => {
+                write!(f, "invalid tunnel control flag byte: 0x{flag:02X} (expected 0 or 1)")
             }
             Self::BufferTooSmall {
                 required,
