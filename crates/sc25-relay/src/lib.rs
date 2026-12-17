@@ -409,9 +409,7 @@ impl RelayState {
             self.increment_ip_count(new_src.ip());
         }
 
-        println!(
-            "[relay] host NAT rebind: tunnel_id=0x{tunnel_id:08x} {old_addr} -> {new_src}"
-        );
+        println!("[relay] host NAT rebind: tunnel_id=0x{tunnel_id:08x} {old_addr} -> {new_src}");
     }
 }
 
@@ -451,17 +449,14 @@ async fn handle_control_packet(
             token,
             timestamp_ms,
         } => {
-            let valid = state
-                .rooms
-                .get_mut(&tunnel_id)
-                .is_some_and(|room| {
-                    if ct_eq_u64(room.token, token) {
-                        room.last_host_activity = Instant::now();
-                        true
-                    } else {
-                        false
-                    }
-                });
+            let valid = state.rooms.get_mut(&tunnel_id).is_some_and(|room| {
+                if ct_eq_u64(room.token, token) {
+                    room.last_host_activity = Instant::now();
+                    true
+                } else {
+                    false
+                }
+            });
             if !valid {
                 return;
             }
@@ -485,17 +480,14 @@ async fn handle_control_packet(
             if payload.is_empty() || payload.len() > MAX_GAME_DATAGRAM_LEN {
                 return;
             }
-            let valid = state
-                .rooms
-                .get_mut(&tunnel_id)
-                .is_some_and(|room| {
-                    if ct_eq_u64(room.token, token) {
-                        room.last_host_activity = Instant::now();
-                        true
-                    } else {
-                        false
-                    }
-                });
+            let valid = state.rooms.get_mut(&tunnel_id).is_some_and(|room| {
+                if ct_eq_u64(room.token, token) {
+                    room.last_host_activity = Instant::now();
+                    true
+                } else {
+                    false
+                }
+            });
             if !valid {
                 return;
             }
@@ -914,7 +906,9 @@ impl PortPool {
     }
 }
 
-fn generate_credentials(existing: &HashMap<u32, RoomHandle>) -> Result<(u32, u64), getrandom::Error> {
+fn generate_credentials(
+    existing: &HashMap<u32, RoomHandle>,
+) -> Result<(u32, u64), getrandom::Error> {
     let mut raw = [0u8; 12];
     for _ in 0..16 {
         getrandom::fill(&mut raw)?;

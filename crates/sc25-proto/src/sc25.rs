@@ -519,8 +519,8 @@ mod tests {
             game_version: "2.5.42.0".to_owned(),
             instance_name: "MiMundo".to_owned(),
             server_guid: [
-                0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
-                0x0e, 0x0f, 0x10,
+                0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+                0x0f, 0x10,
             ],
             motd: "¡Bienvenidos! 🎮 日本語".to_owned(),
             host_name: "Jugador_Host".to_owned(),
@@ -529,8 +529,8 @@ mod tests {
             max_players: 8,
             flags: FLAG_PASSWORD_REQUIRED,
             connect_nonce: [
-                0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66,
-                0x77, 0x88, 0x99,
+                0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+                0x88, 0x99,
             ],
         }
     }
@@ -592,7 +592,10 @@ mod tests {
         // Invalid flag
         let mut bad_flag = valid;
         bad_flag[7] = 0x02;
-        assert_eq!(parse_scdq(&bad_flag), Err(Sc25Error::InvalidDiscoveryFlag(2)));
+        assert_eq!(
+            parse_scdq(&bad_flag),
+            Err(Sc25Error::InvalidDiscoveryFlag(2))
+        );
     }
 
     #[test]

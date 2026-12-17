@@ -1,0 +1,44 @@
+[Unit]
+Description=Survivalcraft 2.5 UDP-over-UDP Relay Server (sc25-relay)
+Documentation=https://github.com/ElOmar3/sc25-relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=sc25relay
+Group=sc25relay
+
+# Default flags (can be overridden in /etc/default/sc25-relay via SC25_RELAY_ARGS)
+Environment="SC25_RELAY_ARGS=--control-bind 0.0.0.0:40199 --public-bind-ip 0.0.0.0 --port-start 41000 --port-end 45000 --max-rooms-per-ip 3 --max-peers-per-room 64"
+EnvironmentFile=-/etc/default/sc25-relay
+
+ExecStart=/usr/local/bin/sc25-relay $SC25_RELAY_ARGS
+Restart=always
+RestartSec=3
+
+# Allow high concurrent UDP sockets without hitting default 1024 FD cap
+LimitNOFILE=65536
+
+# Hardening (unprivileged ports > 1024, no filesystem writes required)
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictAddressFamilies=AF_INET AF_INET6
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=sc25-relay
+
+[Install]
+WantedBy=multi-user.target

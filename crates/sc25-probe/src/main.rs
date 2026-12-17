@@ -71,7 +71,9 @@ fn main() -> ExitCode {
 
     if responses.is_empty() {
         println!("\nNo Survivalcraft 2.5 responses received.");
-        println!("Make sure a Survivalcraft 2.5 world is currently open/hosting on the target address.");
+        println!(
+            "Make sure a Survivalcraft 2.5 world is currently open/hosting on the target address."
+        );
         return ExitCode::SUCCESS;
     }
 
@@ -79,10 +81,7 @@ fn main() -> ExitCode {
         print_response(resp, echo_time, cfg.show_hex);
     }
 
-    println!(
-        "\nDone: received {} response(s).",
-        responses.len()
-    );
+    println!("\nDone: received {} response(s).", responses.len());
     ExitCode::SUCCESS
 }
 
@@ -95,9 +94,13 @@ fn print_usage() {
     println!("OPTIONS:");
     println!("    -t, --target <IP[:PORT]>   Probe a specific IPv4/IPv6 endpoint (default port: {DEFAULT_PORT})");
     println!("                               Without --target, scans 127.0.0.1:{PORT_SCAN_START}..={PORT_SCAN_END}");
-    println!("        --hex                  Always print full hex + ASCII dump of received datagrams");
+    println!(
+        "        --hex                  Always print full hex + ASCII dump of received datagrams"
+    );
     println!("        --timeout-ms <MS>      Receive timeout in milliseconds (default: {DEFAULT_TIMEOUT_MS})");
-    println!("        --lan                  Send SCDQ with flag=1 (LAN) instead of flag=0 (directed)");
+    println!(
+        "        --lan                  Send SCDQ with flag=1 (LAN) instead of flag=0 (directed)"
+    );
     println!("    -h, --help                 Show this help message");
 }
 
@@ -368,7 +371,10 @@ mod tests {
     fn cli_arg_parsing_defaults_and_options() {
         let default_cfg = parse_args(&[]).unwrap();
         assert_eq!(default_cfg.target, None);
-        assert_eq!(default_cfg.timeout, Duration::from_millis(DEFAULT_TIMEOUT_MS));
+        assert_eq!(
+            default_cfg.timeout,
+            Duration::from_millis(DEFAULT_TIMEOUT_MS)
+        );
         assert_eq!(default_cfg.flag, DiscoveryFlag::Directed);
         assert!(!default_cfg.show_hex);
         assert!(!default_cfg.show_help);

@@ -21,3 +21,8 @@ getrandom = "0.3"
 unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
+
+[profile.release]
+lto = true
+strip = true
+codegen-units = 1

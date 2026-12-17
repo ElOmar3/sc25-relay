@@ -154,9 +154,7 @@ async fn start_relay(
     (control_addr, shutdown_tx, handle)
 }
 
-async fn wait_for_session(
-    rx: &mut watch::Receiver<Option<HostSessionInfo>>,
-) -> HostSessionInfo {
+async fn wait_for_session(rx: &mut watch::Receiver<Option<HostSessionInfo>>) -> HostSessionInfo {
     timeout(Duration::from_secs(5), async {
         loop {
             if let Some(info) = rx.borrow().clone() {
@@ -185,6 +183,7 @@ async fn full_scdq_scsi_and_two_parallel_clients_use_distinct_local_ports() {
 
     let mut host_cfg = HostConfig::new(control_addr.to_string());
     host_cfg.local_port = Some(mock.addr.port());
+    host_cfg.copy_to_clipboard = false;
     host_cfg.detect_interval = Duration::from_millis(100);
     host_cfg.detect_probe_window = Duration::from_millis(250);
     host_cfg.keepalive_interval = Duration::from_secs(5);
@@ -292,8 +291,14 @@ async fn full_scdq_scsi_and_two_parallel_clients_use_distinct_local_ports() {
     );
 
     // Stickiness within each peer:
-    assert_eq!(ports_a.0, ports_a.1, "Client A local port must remain sticky");
-    assert_eq!(ports_b.0, ports_b.1, "Client B local port must remain sticky");
+    assert_eq!(
+        ports_a.0, ports_a.1,
+        "Client A local port must remain sticky"
+    );
+    assert_eq!(
+        ports_b.0, ports_b.1,
+        "Client B local port must remain sticky"
+    );
     // Isolation between distinct peers (no PeersByAddress collision):
     assert_ne!(
         ports_a.0, ports_b.0,
@@ -306,6 +311,10 @@ async fn full_scdq_scsi_and_two_parallel_clients_use_distinct_local_ports() {
     let distinct_ports: HashSet<u16> = recorded.keys().map(SocketAddr::port).collect();
     assert!(distinct_ports.contains(&ports_a.0));
     assert!(distinct_ports.contains(&ports_b.0));
+    // Every endpoint must be on loopback (either isolated 127.0.1.x or fallback 127.0.0.1).
+    for addr in recorded.keys() {
+        assert!(addr.ip().is_loopback(), "expected loopback IP, got {addr}");
+    }
     drop(recorded);
 
     // The mock also received SCDQ probes from host autodetection plus both clients' local sockets.
@@ -424,7 +433,10 @@ async fn unregister_releases_port_immediately_and_timeouts_expire_room_and_peer(
     }
     .encode(&mut send_buf)
     .unwrap();
-    host1.send_to(&send_buf[..ka_len], control_addr).await.unwrap();
+    host1
+        .send_to(&send_buf[..ka_len], control_addr)
+        .await
+        .unwrap();
 
     let expired_peer_id = timeout(Duration::from_secs(2), async {
         loop {
@@ -455,14 +467,20 @@ async fn unregister_releases_port_immediately_and_timeouts_expire_room_and_peer(
     }
     .encode(&mut send_buf)
     .unwrap();
-    host1.send_to(&send_buf[..unreg_len], control_addr).await.unwrap();
+    host1
+        .send_to(&send_buf[..unreg_len], control_addr)
+        .await
+        .unwrap();
 
     // Small yield so relay processes Unregister on loopback, then host2 registers immediately.
     tokio::time::sleep(Duration::from_millis(30)).await;
     let reg_len = TunnelMessage::Register { requested_port: 0 }
         .encode(&mut send_buf)
         .unwrap();
-    host2.send_to(&send_buf[..reg_len], control_addr).await.unwrap();
+    host2
+        .send_to(&send_buf[..reg_len], control_addr)
+        .await
+        .unwrap();
     let (len, _) = timeout(Duration::from_secs(2), host2.recv_from(&mut recv_buf))
         .await
         .unwrap()
@@ -475,7 +493,10 @@ async fn unregister_releases_port_immediately_and_timeouts_expire_room_and_peer(
 
     // 5. Let host2 go silent -> room expires after room_timeout (350 ms) and returns port to pool.
     tokio::time::sleep(Duration::from_millis(550)).await;
-    host1.send_to(&send_buf[..reg_len], control_addr).await.unwrap();
+    host1
+        .send_to(&send_buf[..reg_len], control_addr)
+        .await
+        .unwrap();
     let (len, _) = timeout(Duration::from_secs(2), host1.recv_from(&mut recv_buf))
         .await
         .unwrap()
@@ -511,7 +532,10 @@ async fn rejects_invalid_token_and_updates_host_addr_on_valid_nat_rebind() {
     let reg_len = TunnelMessage::Register { requested_port: 0 }
         .encode(&mut send_buf)
         .unwrap();
-    host_a.send_to(&send_buf[..reg_len], control_addr).await.unwrap();
+    host_a
+        .send_to(&send_buf[..reg_len], control_addr)
+        .await
+        .unwrap();
     let (len, _) = timeout(Duration::from_secs(2), host_a.recv_from(&mut recv_buf))
         .await
         .unwrap()
@@ -602,9 +626,12 @@ async fn rejects_invalid_token_and_updates_host_addr_on_valid_nat_rebind() {
 
     // Attacker must NOT receive KeepAliveAck, and peer must NOT receive spoofed Data.
     assert!(
-        timeout(Duration::from_millis(150), attacker.recv_from(&mut recv_buf))
-            .await
-            .is_err(),
+        timeout(
+            Duration::from_millis(150),
+            attacker.recv_from(&mut recv_buf)
+        )
+        .await
+        .is_err(),
         "attacker with wrong token must not receive KeepAliveAck"
     );
     assert!(
@@ -715,6 +742,7 @@ async fn host_auto_reregisters_after_relay_restart_and_missed_keepalive_acks() {
     let mut host_cfg = HostConfig::new(control_addr.to_string());
     host_cfg.local_port = Some(mock.addr.port());
     host_cfg.no_wait = true;
+    host_cfg.copy_to_clipboard = false;
     host_cfg.keepalive_interval = Duration::from_millis(80);
     host_cfg.keepalive_miss_threshold = 3;
     host_cfg.register_retry_initial = Duration::from_millis(80);
@@ -732,7 +760,9 @@ async fn host_auto_reregisters_after_relay_restart_and_missed_keepalive_acks() {
 
     // Simulate VPS relay restart on the exact same control_addr: all in-memory rooms are wiped.
     let _ = relay_stop1.send(true);
-    let _ = timeout(Duration::from_secs(3), relay_handle1).await.unwrap();
+    let _ = timeout(Duration::from_secs(3), relay_handle1)
+        .await
+        .unwrap();
 
     let relay_cfg2 = RelayConfig {
         control_bind: control_addr,
@@ -748,7 +778,10 @@ async fn host_auto_reregisters_after_relay_restart_and_missed_keepalive_acks() {
     let relay_handle2 = tokio::spawn(async move {
         let _ = run_relay(relay_cfg2, relay_stop2_rx, Some(bound_tx)).await;
     });
-    let _ = timeout(Duration::from_secs(3), bound_rx).await.unwrap().unwrap();
+    let _ = timeout(Duration::from_secs(3), bound_rx)
+        .await
+        .unwrap()
+        .unwrap();
 
     // Host should miss 3 KeepAliveAcks from the restarted relay and automatically re-register.
     let second_session = timeout(Duration::from_secs(5), async {
@@ -767,7 +800,10 @@ async fn host_auto_reregisters_after_relay_restart_and_missed_keepalive_acks() {
     // Verify traffic flows cleanly over the newly re-registered tunnel!
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let scdq = build_scdq(DiscoveryFlag::Directed, 77.5).unwrap();
-    client.send_to(&scdq, second_session.public_addr).await.unwrap();
+    client
+        .send_to(&scdq, second_session.public_addr)
+        .await
+        .unwrap();
     let mut buf = [0u8; 1024];
     let (n, src) = timeout(Duration::from_secs(2), client.recv_from(&mut buf))
         .await
@@ -781,7 +817,9 @@ async fn host_auto_reregisters_after_relay_restart_and_missed_keepalive_acks() {
     let _ = host_stop.send(true);
     let _ = timeout(Duration::from_secs(3), host_handle).await.unwrap();
     let _ = relay_stop2.send(true);
-    let _ = timeout(Duration::from_secs(3), relay_handle2).await.unwrap();
+    let _ = timeout(Duration::from_secs(3), relay_handle2)
+        .await
+        .unwrap();
     mock.stop().await;
 }
 
@@ -802,6 +840,7 @@ async fn host_closes_local_peer_socket_when_relay_sends_peer_expired() {
     let mut host_cfg = HostConfig::new(control_addr.to_string());
     host_cfg.local_port = Some(mock.addr.port());
     host_cfg.no_wait = true;
+    host_cfg.copy_to_clipboard = false;
     host_cfg.keepalive_interval = Duration::from_secs(5);
     host_cfg.local_peer_timeout = Duration::from_secs(30);
 

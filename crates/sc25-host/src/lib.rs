@@ -3,11 +3,12 @@
 //! Responsibilities:
 //! - Autodetect a running local Survivalcraft 2.5 world on `127.0.0.1:40200..=40209` via
 //!   directed `SCDQ` probes (unless `--local-port` + `--no-wait` is specified).
-//! - Register a public UDP tunnel endpoint with `sc25-relay` and display the exact numeric
-//!   `IPv4:PORT` address ready to paste into Survivalcraft 2.5's *Server Address* field.
-//! - Maintain a dedicated local ephemeral UDP socket (`127.0.0.1:0`) per remote `peer_id`
-//!   so Survivalcraft 2.5's `PeersByAddress` tracks every player independently with full
-//!   endpoint stickiness (`SCDQ -> SCSI -> SCCR/SCCA -> gameplay`).
+//! - Register a public UDP tunnel endpoint with `sc25-relay` (defaulting to
+//!   `relay.laniatek.online:40199`), display the exact numeric `IPv4:PORT` address ready to paste
+//!   into Survivalcraft 2.5's *Server Address* field, and optionally copy it to the Windows clipboard.
+//! - Maintain a dedicated local ephemeral UDP socket per remote `peer_id` (preferring an isolated
+//!   loopback IP in `127.0.1.X`/`127.0.2.X` with automatic fallback to `127.0.0.1:0`) so
+//!   Survivalcraft 2.5 tracks every player independently with full endpoint stickiness.
 //! - Keep the tunnel alive with periodic `KeepAlive` / `KeepAliveAck` probes, automatically
 //!   re-registering if 3 consecutive ACKs are missed, and sending `Unregister` on Ctrl+C.
 
@@ -28,6 +29,10 @@ use tokio::net::{lookup_host, UdpSocket};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+/// Default public relay control endpoint used when `--relay` and `SC25_RELAY` are omitted.
+pub const DEFAULT_RELAY_ADDR: &str = "relay.laniatek.online:40199";
+/// Environment variable name to override the default relay control endpoint.
+pub const RELAY_ENV_VAR: &str = "SC25_RELAY";
 /// Interval between local Survivalcraft 2.5 discovery scans during autodetection.
 pub const DEFAULT_DETECT_INTERVAL: Duration = Duration::from_secs(2);
 /// Probe listen window per discovery scan iteration.
@@ -56,6 +61,8 @@ pub struct HostConfig {
     pub local_port: Option<u16>,
     /// Skip waiting for a local `SCSI` response (requires `local_port` to be `Some`).
     pub no_wait: bool,
+    /// Copy the assigned `IPv4:PORT` address to the Windows clipboard upon registration.
+    pub copy_to_clipboard: bool,
     /// Interval between autodetection scans.
     pub detect_interval: Duration,
     /// Timeout per single discovery probe window.
@@ -79,6 +86,7 @@ impl HostConfig {
             relay: relay.into(),
             local_port: None,
             no_wait: false,
+            copy_to_clipboard: true,
             detect_interval: DEFAULT_DETECT_INTERVAL,
             detect_probe_window: DEFAULT_DETECT_PROBE_WINDOW,
             keepalive_interval: DEFAULT_KEEPALIVE_INTERVAL,
@@ -124,6 +132,7 @@ impl HostConfig {
 pub struct CliOptions {
     pub config: HostConfig,
     pub show_help: bool,
+    pub pause_on_exit: bool,
 }
 
 /// Active tunnel session metadata published when the host finishes registering.
@@ -143,20 +152,33 @@ pub fn print_usage() {
     println!("sc25-host — Host agent for Survivalcraft 2.5 UDP-over-UDP tunnels");
     println!();
     println!("USAGE:");
-    println!("    sc25-host --relay <HOST_OR_IP:PORT> [OPTIONS]");
+    println!("    sc25-host [OPTIONS]");
     println!();
     println!("OPTIONS:");
-    println!("    --relay <HOST_OR_IP:PORT>   Relay control endpoint (required; e.g. 127.0.0.1:40199)");
+    println!(
+        "    --relay <HOST_OR_IP:PORT>   Relay control endpoint (default: ${RELAY_ENV_VAR} or {DEFAULT_RELAY_ADDR})"
+    );
     println!("    --local-port <U16>          Local Survivalcraft 2.5 UDP port (default: auto-scan 40200..=40209)");
     println!("    --no-wait                   Open tunnel immediately without waiting for local SCSI (requires --local-port)");
+    println!("    --no-clipboard              Disable automatic clipboard copy of Server Address on Windows");
+    println!("    --pause-on-exit             Wait for Enter before closing the console window");
     println!("    -h, --help                  Show this help message");
 }
 
-/// Parses command-line arguments (without argv[0]) into [`CliOptions`].
+/// Parses command-line arguments (without argv[0]) into [`CliOptions`], reading `SC25_RELAY`
+/// from the process environment if `--relay` is not explicitly provided.
 pub fn parse_args(args: &[String]) -> Result<CliOptions, String> {
+    let env_relay = std::env::var(RELAY_ENV_VAR).ok();
+    parse_args_with_env(args, env_relay.as_deref())
+}
+
+/// Parses command-line arguments with an explicit optional `SC25_RELAY` environment value.
+pub fn parse_args_with_env(args: &[String], env_relay: Option<&str>) -> Result<CliOptions, String> {
     let mut relay: Option<String> = None;
     let mut local_port: Option<u16> = None;
     let mut no_wait = false;
+    let mut no_clipboard = false;
+    let mut pause_on_exit = false;
     let mut show_help = false;
 
     let mut i = 0;
@@ -168,6 +190,12 @@ pub fn parse_args(args: &[String]) -> Result<CliOptions, String> {
             }
             "--no-wait" => {
                 no_wait = true;
+            }
+            "--no-clipboard" => {
+                no_clipboard = true;
+            }
+            "--pause-on-exit" => {
+                pause_on_exit = true;
             }
             "--relay" => {
                 i += 1;
@@ -198,23 +226,30 @@ pub fn parse_args(args: &[String]) -> Result<CliOptions, String> {
 
     if show_help {
         return Ok(CliOptions {
-            config: HostConfig::new(""),
+            config: HostConfig::new(DEFAULT_RELAY_ADDR),
             show_help: true,
+            pause_on_exit,
         });
     }
 
-    let relay_str = relay.ok_or_else(|| {
-        String::from("missing required argument --relay <HOST_OR_IP:PORT>")
-    })?;
+    let relay_str = match relay {
+        Some(cli_val) => cli_val,
+        None => match env_relay.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(env_val) => env_val.to_owned(),
+            None => DEFAULT_RELAY_ADDR.to_owned(),
+        },
+    };
 
     let mut config = HostConfig::new(relay_str);
     config.local_port = local_port;
     config.no_wait = no_wait;
+    config.copy_to_clipboard = !no_clipboard;
     config.validate()?;
 
     Ok(CliOptions {
         config,
         show_help: false,
+        pause_on_exit,
     })
 }
 
@@ -273,13 +308,14 @@ pub async fn run_host(
     let relay_addr = resolve_relay_addr(&config.relay).await?;
     println!("[host] relay resolved: {} -> {relay_addr}", config.relay);
 
-    let (local_port, server_info) = match detect_or_wait_local_world(&config, &mut shutdown_rx).await? {
-        Some(found) => found,
-        None => {
-            println!("[host] cancelled before detecting a local world.");
-            return Ok(());
-        }
-    };
+    let (local_port, server_info) =
+        match detect_or_wait_local_world(&config, &mut shutdown_rx).await? {
+            Some(found) => found,
+            None => {
+                println!("[host] cancelled before detecting a local world.");
+                return Ok(());
+            }
+        };
 
     let local_target = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), local_port);
     let relay_bind = if relay_addr.is_ipv6() {
@@ -312,7 +348,14 @@ pub async fn run_host(
             server_info: server_info.clone(),
         };
 
-        print_tunnel_banner(&info);
+        let copied_to_clipboard = if config.copy_to_clipboard {
+            let addr_text = format_sc25_address(info.public_addr);
+            copy_text_to_clipboard_async(addr_text).await
+        } else {
+            false
+        };
+
+        print_tunnel_banner(&info, copied_to_clipboard);
 
         if let Some(ref tx) = session_tx {
             let _ = tx.send(Some(info));
@@ -340,9 +383,7 @@ pub async fn run_host(
                 break;
             }
             SessionOutcome::Reconnect => {
-                println!(
-                    "[host] re-registering tunnel with relay {relay_addr}..."
-                );
+                println!("[host] re-registering tunnel with relay {relay_addr}...");
             }
         }
     }
@@ -500,7 +541,10 @@ async fn register_with_backoff(
             println!("[host] retrying tunnel registration (attempt #{attempt})...");
         }
 
-        if let Err(err) = relay_sock.send_to(&send_buf[..register_len], relay_addr).await {
+        if let Err(err) = relay_sock
+            .send_to(&send_buf[..register_len], relay_addr)
+            .await
+        {
             if !is_ignorable_udp_error(&err) {
                 eprintln!("[host] warning: failed sending Register to {relay_addr}: {err}");
             }
@@ -570,7 +614,7 @@ async fn register_with_backoff(
 
 struct PeerSocketHandle {
     sock: Arc<UdpSocket>,
-    local_port: u16,
+    local_addr: SocketAddr,
     last_activity_ms: Arc<AtomicU64>,
     stop_tx: watch::Sender<bool>,
     join_handle: JoinHandle<()>,
@@ -662,9 +706,9 @@ async fn run_active_session(
 
                 for peer_id in expired {
                     if let Some(handle) = peers.remove(&peer_id) {
+                        let active = peers.len();
                         println!(
-                            "[host] peer {peer_id} local socket (127.0.0.1:{}) expired by local inactivity",
-                            handle.local_port
+                            "[host] jugador desconectado (peer #{peer_id}, activos: {active})"
                         );
                         stop_peer_handle(handle).await;
                     }
@@ -718,10 +762,6 @@ async fn run_active_session(
                                     .await
                                     {
                                         Ok(peer) => {
-                                            println!(
-                                                "[host] mapped peer_id={peer_id} -> local socket 127.0.0.1:{} -> {local_target}",
-                                                peer.local_port
-                                            );
                                             if let Err(err) =
                                                 peer.sock.send_to(payload, local_target).await
                                             {
@@ -731,7 +771,12 @@ async fn run_active_session(
                                                     );
                                                 }
                                             }
+                                            let local_addr = peer.local_addr;
                                             peers.insert(peer_id, peer);
+                                            let active = peers.len();
+                                            println!(
+                                                "[host] jugador conectado (peer #{peer_id}, activos: {active}) [local {local_addr}]"
+                                            );
                                         }
                                         Err(err) => {
                                             eprintln!(
@@ -755,9 +800,9 @@ async fn run_active_session(
                                 peer_id,
                             } if msg_tid == tunnel_id && msg_tok == token => {
                                 if let Some(handle) = peers.remove(&peer_id) {
+                                    let active = peers.len();
                                     println!(
-                                        "[host] peer {peer_id} expired by relay; closed local socket 127.0.0.1:{}",
-                                        handle.local_port
+                                        "[host] jugador desconectado (peer #{peer_id}, activos: {active})"
                                     );
                                     stop_peer_handle(handle).await;
                                 }
@@ -780,6 +825,33 @@ async fn run_active_session(
     Ok(outcome)
 }
 
+/// Derives a dedicated IPv4 loopback address inside `127.0.1.1..=127.0.254.254` for a `peer_id`,
+/// avoiding `.0` and `.255` octets so Survivalcraft 2.5 sees distinct client IPs per remote peer.
+pub fn loopback_ip_for_peer(peer_id: u16) -> Ipv4Addr {
+    let idx = u32::from(peer_id.saturating_sub(1));
+    let octet3 = 1 + ((idx / 254) % 254);
+    let octet4 = 1 + (idx % 254);
+    Ipv4Addr::new(127, 0, octet3 as u8, octet4 as u8)
+}
+
+/// Binds a local ephemeral UDP socket on a dedicated loopback IP for `peer_id`, falling back
+/// silently to `127.0.0.1:0` if the OS rejects binding on the derived loopback IP.
+pub async fn bind_peer_loopback_socket(peer_id: u16) -> io::Result<UdpSocket> {
+    let preferred = SocketAddr::new(IpAddr::V4(loopback_ip_for_peer(peer_id)), 0);
+    let fallback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    bind_udp_with_fallback(preferred, fallback).await
+}
+
+async fn bind_udp_with_fallback(
+    preferred: SocketAddr,
+    fallback: SocketAddr,
+) -> io::Result<UdpSocket> {
+    match UdpSocket::bind(preferred).await {
+        Ok(sock) => Ok(sock),
+        Err(_) => UdpSocket::bind(fallback).await,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn spawn_peer_socket(
     peer_id: u16,
@@ -791,10 +863,10 @@ async fn spawn_peer_socket(
     session_start: Instant,
     initial_ms: u64,
 ) -> io::Result<PeerSocketHandle> {
-    // Bind a distinct local ephemeral port per peer_id so Survivalcraft 2.5's PeersByAddress
-    // tracks every remote player independently without address collisions.
-    let sock = Arc::new(UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await?);
-    let local_port = sock.local_addr()?.port();
+    // Bind a distinct local loopback IP + ephemeral port per peer_id so Survivalcraft 2.5's
+    // PeersByAddress and per-IP rate limits treat every remote player independently.
+    let sock = Arc::new(bind_peer_loopback_socket(peer_id).await?);
+    let local_addr = sock.local_addr()?;
     let last_activity_ms = Arc::new(AtomicU64::new(initial_ms));
     let (stop_tx, mut stop_rx) = watch::channel(false);
 
@@ -843,7 +915,7 @@ async fn spawn_peer_socket(
                         Err(err) if is_ignorable_udp_error(&err) => continue,
                         Err(err) => {
                             eprintln!(
-                                "[host] warning: local socket error for peer {peer_id} (127.0.0.1:{local_port}): {err}"
+                                "[host] warning: local socket error for peer {peer_id} ({local_addr}): {err}"
                             );
                             break;
                         }
@@ -855,7 +927,7 @@ async fn spawn_peer_socket(
 
     Ok(PeerSocketHandle {
         sock,
-        local_port,
+        local_addr,
         last_activity_ms,
         stop_tx,
         join_handle,
@@ -886,13 +958,67 @@ async fn send_unregister(
     }
 }
 
-fn print_tunnel_banner(info: &HostSessionInfo) {
+/// Copies `text` to the system clipboard on Windows using `clip.exe` without opening a window.
+/// Returns `true` if copied successfully, or `false` on non-Windows platforms / if unavailable.
+pub fn copy_text_to_clipboard(text: &str) -> bool {
+    #[cfg(windows)]
+    {
+        use std::io::Write;
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let Ok(mut child) = Command::new("clip")
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return false;
+        };
+
+        let write_ok = if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(text.as_bytes()).is_ok()
+        } else {
+            false
+        };
+
+        if !write_ok {
+            let _ = child.kill();
+            let _ = child.wait();
+            return false;
+        }
+
+        child.wait().map(|status| status.success()).unwrap_or(false)
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = text;
+        false
+    }
+}
+
+async fn copy_text_to_clipboard_async(text: String) -> bool {
+    let handle = tokio::task::spawn_blocking(move || copy_text_to_clipboard(&text));
+    matches!(
+        tokio::time::timeout(Duration::from_secs(2), handle).await,
+        Ok(Ok(true))
+    )
+}
+
+fn print_tunnel_banner(info: &HostSessionInfo, copied_to_clipboard: bool) {
     let sc25_addr = format_sc25_address(info.public_addr);
     println!();
     println!("================================================================");
     println!("  TUNEL SURVIVALCRAFT 2.5 ACTIVO");
     println!("----------------------------------------------------------------");
     println!("  Server Address (pegar en Join Game):  {sc25_addr}");
+    if copied_to_clipboard {
+        println!("                                        (copiado al portapapeles)");
+    }
     println!("----------------------------------------------------------------");
     println!("  Mundo local  : 127.0.0.1:{}", info.local_port);
     println!("  Relay        : {}", info.relay_addr);
@@ -957,16 +1083,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cli_arg_parsing_valid_and_invalid_combinations() {
-        let args: Vec<String> = ["--relay", "127.0.0.1:40199"]
-            .into_iter()
-            .map(String::from)
-            .collect();
-        let opts = parse_args(&args).unwrap();
+    fn cli_arg_parsing_defaults_env_and_invalid_combinations() {
+        // No args and no env var -> uses DEFAULT_RELAY_ADDR
+        let opts_default = parse_args_with_env(&[], None).unwrap();
+        assert!(!opts_default.show_help);
+        assert!(!opts_default.pause_on_exit);
+        assert_eq!(opts_default.config.relay, DEFAULT_RELAY_ADDR);
+        assert_eq!(opts_default.config.local_port, None);
+        assert!(!opts_default.config.no_wait);
+        assert!(opts_default.config.copy_to_clipboard);
+
+        // SC25_RELAY env var overrides default
+        let opts_env = parse_args_with_env(&[], Some("198.51.100.5:40199")).unwrap();
+        assert_eq!(opts_env.config.relay, "198.51.100.5:40199");
+
+        // Explicit --relay overrides SC25_RELAY env var
+        let args: Vec<String> = [
+            "--relay",
+            "127.0.0.1:40199",
+            "--no-clipboard",
+            "--pause-on-exit",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let opts = parse_args_with_env(&args, Some("198.51.100.5:40199")).unwrap();
         assert!(!opts.show_help);
+        assert!(opts.pause_on_exit);
         assert_eq!(opts.config.relay, "127.0.0.1:40199");
-        assert_eq!(opts.config.local_port, None);
-        assert!(!opts.config.no_wait);
+        assert!(!opts.config.copy_to_clipboard);
 
         let args2: Vec<String> = [
             "--relay=relay.laniatek.online:40199",
@@ -976,27 +1121,64 @@ mod tests {
         .into_iter()
         .map(String::from)
         .collect();
-        let opts2 = parse_args(&args2).unwrap();
+        let opts2 = parse_args_with_env(&args2, None).unwrap();
         assert_eq!(opts2.config.relay, "relay.laniatek.online:40199");
         assert_eq!(opts2.config.local_port, Some(40201));
         assert!(opts2.config.no_wait);
 
-        // Missing --relay must fail
-        assert!(parse_args(&[]).is_err());
+        // Empty --relay must fail
+        let bad_relay: Vec<String> = ["--relay="].into_iter().map(String::from).collect();
+        assert!(parse_args_with_env(&bad_relay, None).is_err());
 
         // --no-wait without --local-port must fail
         let bad_nowait: Vec<String> = ["--relay", "127.0.0.1:40199", "--no-wait"]
             .into_iter()
             .map(String::from)
             .collect();
-        assert!(parse_args(&bad_nowait).is_err());
+        assert!(parse_args_with_env(&bad_nowait, None).is_err());
 
         // --local-port 0 must fail
         let bad_port: Vec<String> = ["--relay", "127.0.0.1:40199", "--local-port", "0"]
             .into_iter()
             .map(String::from)
             .collect();
-        assert!(parse_args(&bad_port).is_err());
+        assert!(parse_args_with_env(&bad_port, None).is_err());
+    }
+
+    #[test]
+    fn loopback_ip_derivation_avoids_zero_and_255_and_spans_subnets() {
+        assert_eq!(loopback_ip_for_peer(1), Ipv4Addr::new(127, 0, 1, 1));
+        assert_eq!(loopback_ip_for_peer(2), Ipv4Addr::new(127, 0, 1, 2));
+        assert_eq!(loopback_ip_for_peer(254), Ipv4Addr::new(127, 0, 1, 254));
+        assert_eq!(loopback_ip_for_peer(255), Ipv4Addr::new(127, 0, 2, 1));
+        assert_eq!(loopback_ip_for_peer(508), Ipv4Addr::new(127, 0, 2, 254));
+        assert_eq!(loopback_ip_for_peer(509), Ipv4Addr::new(127, 0, 3, 1));
+
+        for peer_id in 0..=1024u16 {
+            let ip = loopback_ip_for_peer(peer_id);
+            let octets = ip.octets();
+            assert_eq!(octets[0], 127);
+            assert_eq!(octets[1], 0);
+            assert!((1..=254).contains(&octets[2]));
+            assert!((1..=254).contains(&octets[3]));
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_loopback_bind_and_silent_fallback_work() {
+        // Dedicated peer loopback bind (or automatic fallback on OSes that disallow 127.0.1.x)
+        let s1 = bind_peer_loopback_socket(1).await.unwrap();
+        let addr1 = s1.local_addr().unwrap();
+        assert!(addr1.ip().is_loopback());
+        assert_ne!(addr1.port(), 0);
+
+        // Explicit unbindable preferred IP (TEST-NET-1 192.0.2.1) must fall back silently to 127.0.0.1:0
+        let unbindable = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 0);
+        let fallback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let s_fallback = bind_udp_with_fallback(unbindable, fallback).await.unwrap();
+        let fb_addr = s_fallback.local_addr().unwrap();
+        assert_eq!(fb_addr.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_ne!(fb_addr.port(), 0);
     }
 
     #[test]

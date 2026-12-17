@@ -40,7 +40,7 @@ El proyecto está organizado como un workspace de Cargo con cero dependencias pe
 | `crates/sc25-proto` | Disponible | Librería de protocolo: codecs defensivos del descubrimiento UDP nativo de SC 2.5 (`SCDQ`/`SCSI`, puertos `40200–40209`) y especificación binaria *zero-alloc* del túnel UDP-sobre-UDP (cabecera compacta de 16 bytes, `MAX_GAME_DATAGRAM_LEN = 1400`, pensada para no fragmentar paquetes de 1024 B bajo MTU de 1280 B). |
 | `crates/sc25-probe` | Disponible | Herramienta CLI para sondear en vivo servidores Survivalcraft 2.5 locales o remotos, medir RTT, inspeccionar `ServerInfo` y volcar tramas en hexadecimal. |
 | `crates/sc25-relay` | Disponible | Servidor relay UDP público en `tokio` con pool de puertos por sala, límites por IP/peer, rebinding NAT validado por token y expiración automática de salas y peers inactivos. |
-| `crates/sc25-host` | Disponible | Agente ligero en `tokio` para el host que autodetecta Survivalcraft 2.5 (`127.0.0.1:40200..=40209`), mantiene el túnel con keepalives y mapea un socket UDP local independiente por cada jugador remoto. |
+| `crates/sc25-host` | Disponible | Agente ligero en `tokio` para el host que autodetecta Survivalcraft 2.5 (`127.0.0.1:40200..=40209`), usa `relay.laniatek.online:40199` por defecto, copia la dirección `IP:PUERTO` al portapapeles en Windows, mantiene keepalives y aísla cada jugador remoto en un socket loopback dedicado (`127.0.1.X` con fallback a `127.0.0.1:0`). |
 
 ---
 
@@ -50,12 +50,41 @@ El proyecto está organizado como un workspace de Cargo con cero dependencias pe
 |---|---|---|
 | **Fase 1** | Núcleo de protocolo (`sc25-proto`) y herramienta CLI de verificación en vivo (`sc25-probe`) | **Completada** |
 | **Fase 2** | Túnel UDP-sobre-UDP MVP (`sc25-relay` + `sc25-host`) con mapeo 1:1 de sockets por peer | **Completada** |
-| **Fase 3** | Despliegue 24/7, hardening operativo, métricas básicas y empaquetado amigable del cliente host | Próxima |
+| **Fase 3** | Pulido UX de `sc25-host` (doble clic, portapapeles, aislamiento loopback), despliegue `systemd` 24/7 y CI/Release automático | **Completada** |
 | **Fase 4** | Directorio público web opcional para descubrir y copiar direcciones `IP:PUERTO` activas | Planificada |
 
 ---
 
-## Uso rápido y prueba local
+## Uso rápido
+
+### Para anfitriones (Windows, doble clic o consola)
+
+1. Abre **Survivalcraft 2.5** y entra a tu mundo con multijugador activo.
+2. Ejecuta `sc25-host.exe` (puedes hacer **doble clic** directamente o ejecutarlo desde consola sin argumentos):
+   - Se conecta automáticamente al relay por defecto **`relay.laniatek.online:40199`** (configurable con `--relay <HOST:PUERTO>` o la variable de entorno `SC25_RELAY`).
+   - Autodetecta tu mundo local en `127.0.0.1:40200..=40209`.
+   - Muestra en pantalla la dirección numérica `IP:PUERTO` y la **copia automáticamente al portapapeles** en Windows (desactivable con `--no-clipboard`).
+3. Comparte esa dirección con tus amigos para que la peguen en *Join Game → Server Address*.
+
+```bash
+# Uso directo con el relay por defecto (relay.laniatek.online:40199)
+sc25-host
+
+# Usar otro relay por flag o variable de entorno SC25_RELAY
+sc25-host --relay 203.0.113.10:40199
+
+# Opciones útiles para scripts o consola Windows
+sc25-host --no-clipboard
+sc25-host --pause-on-exit
+```
+
+### Despliegue 24/7 en tu propio VPS Linux
+
+Consulta la guía paso a paso (servicio `systemd` endurecido, firewall `ufw`/`iptables`, reglas cloud y DNS) en [**`deploy/README.md`**](deploy/README.md).
+
+---
+
+## Compilación y prueba local
 
 ### Requisitos
 
