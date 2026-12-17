@@ -26,7 +26,9 @@ mod tests {
 
         let copper_pixels = icon
             .rgba
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|px| px[0] >= 0xC0 && px[1] >= 0x70 && px[3] == 255)
             .count();
         assert!(
