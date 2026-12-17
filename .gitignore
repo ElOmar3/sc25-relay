@@ -9,3 +9,9 @@ sc25_inspect/
 *.etl
 .env
 .env.*
+android/.gradle/
+android/**/build/
+android/local.properties
+android/app/src/main/jniLibs/**/*.so
+*.jks
+*.keystore

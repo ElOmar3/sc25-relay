@@ -1,6 +1,21 @@
 # sc25-relay
 
-Puente y túnel ligero **UDP-sobre-UDP** escrito en Rust para el multijugador oficial de **Survivalcraft 2.5**.
+> **Página oficial para jugadores y partidas públicas en vivo:** **[https://sc25-web.pages.dev/](https://sc25-web.pages.dev/)**
+
+Puente y túnel ligero **UDP-sobre-UDP** escrito en Rust para el multijugador oficial de **Survivalcraft 2.5** en **Windows** y **Android**, sin root, sin VPN y sin mods.
+
+---
+
+## Descargas por plataforma
+
+| Plataforma | Binario / Paquete | Uso recomendado |
+|---|---|---|
+| **Windows App** | `sc25-host-gui-windows-x86_64.exe` | App gráfica ligera (Carbon OLED + cobre, ES/EN) para abrir tu mundo en PC con 1 clic. |
+| **Android APK** | `sc25-host-android.apk` | App nativa Kotlin + Jetpack Compose (`arm64-v8a` + `armeabi-v7a`, Android 8.0+) con notificación persistente para copiar la dirección sin salir del juego. |
+| **Windows CLI** | `sc25-host-windows-x86_64.exe` / `sc25-probe-windows-x86_64.exe` | Agente de consola ligero y herramienta de sondeo para usuarios avanzados o scripts. |
+| **Linux Relay** | `sc25-relay-linux-x86_64` / `sc25-relay-linux-aarch64` | Servidor relay 24/7 para desplegar en tu propio VPS Linux (`systemd`). |
+
+Todas las versiones compiladas y sus sumas `SHA256SUMS.txt` se publican en [GitHub Releases](https://github.com/ElOmar3/sc25-relay/releases).
 
 ---
 
@@ -8,7 +23,7 @@ Puente y túnel ligero **UDP-sobre-UDP** escrito en Rust para el multijugador of
 
 Survivalcraft 2.5 incorpora multijugador nativo sobre **UDP puro** (puertos **40200–40209** por defecto). En red local (LAN) funciona de inmediato, pero al jugar por internet aparecen dos barreras habituales:
 
-1. **NAT / CGNAT y routers domésticos:** la mayoría de proveedores de internet domésticos y móviles no permiten abrir puertos hacia la PC del host.
+1. **NAT / CGNAT y routers domésticos:** la mayoría de proveedores de internet domésticos y móviles no permiten abrir puertos hacia la PC o celular del host.
 2. **Conexión solo por IP numérica:** el campo *Server Address* del juego acepta únicamente direcciones IPv4 o IPv6 numéricas con puerto (`IP:PUERTO`), sin resolución DNS.
 
 `sc25-relay` resuelve esto mediante un relay UDP minimalista que expone un endpoint público numérico y reenvía los datagramas del juego intactos hacia la partida local del host.
@@ -16,11 +31,11 @@ Survivalcraft 2.5 incorpora multijugador nativo sobre **UDP puro** (puertos **40
 ## Cómo funciona (cero fricción para los jugadores)
 
 ```text
-[Jugador (SC 2.5 oficial)] ──UDP──▶ [VPS: sc25-relay (IP:PUERTO)] ──Túnel UDP──▶ [PC Host: sc25-host] ──UDP──▶ [SC 2.5 local (127.0.0.1:40200)]
+[Jugador (SC 2.5 oficial)] ──UDP──▶ [VPS: sc25-relay (IP:PUERTO)] ──Túnel UDP──▶ [Host Windows/Android: sc25-host] ──UDP──▶ [SC 2.5 local (127.0.0.1:40200)]
 ```
 
-- **Solo el host** ejecuta el agente ligero (`sc25-host`).
-- **Los amigos no instalan nada extra:** abren **Survivalcraft 2.5 oficial** (Windows o Android), van a *Join Game → Server Address* y pegan directamente `IP:PUERTO` asignado por el relay.
+- **Solo el host** ejecuta la app de Windows o Android.
+- **Los amigos no instalan nada extra:** abren **Survivalcraft 2.5 oficial** (Windows o Android), van a *Join Game → Server Address* y pegan directamente `IP:PUERTO` (o consultan salas abiertas en **[https://sc25-web.pages.dev/](https://sc25-web.pages.dev/)**).
 - Los datagramas del juego se preservan de extremo a extremo sin modificar el protocolo nativo.
 
 ## Relación con Survivalcraft 2.4
@@ -33,15 +48,17 @@ Este repositorio (`sc25-relay`) es una arquitectura nueva y limpia enfocada excl
 
 ## Arquitectura del workspace
 
-El proyecto está organizado como un workspace de Cargo con cero dependencias pesadas innecesarias:
+El proyecto está organizado como un workspace de Cargo + módulo nativo Android:
 
-| Crate | Estado | Responsabilidad |
+| Módulo / Crate | Estado | Responsabilidad |
 |---|---|---|
 | `crates/sc25-proto` | Disponible | Librería de protocolo: codecs defensivos del descubrimiento UDP nativo de SC 2.5 (`SCDQ`/`SCSI`, puertos `40200–40209`) y especificación binaria *zero-alloc* del túnel UDP-sobre-UDP (cabecera compacta de 16 bytes, `MAX_GAME_DATAGRAM_LEN = 1400`, pensada para no fragmentar paquetes de 1024 B bajo MTU de 1280 B). |
 | `crates/sc25-probe` | Disponible | Herramienta CLI para sondear en vivo servidores Survivalcraft 2.5 locales o remotos, medir RTT, inspeccionar `ServerInfo` y volcar tramas en hexadecimal. |
 | `crates/sc25-relay` | Disponible | Servidor relay UDP público en `tokio` con pool de puertos por sala, límites por IP/peer, rebinding NAT validado por token, expiración automática y servidor HTTP/1.1 opcional de solo lectura (`/health`, `/api/rooms`) para el directorio público opt-in. |
-| `crates/sc25-host` | Disponible | Motor desacoplado (`HostCommand`/`HostStatus`) y agente CLI ligero en `tokio` que autodetecta Survivalcraft 2.5 (`127.0.0.1:40200..=40209`), usa `relay.laniatek.online:40199` por defecto, soporta cambio de visibilidad pública en vivo (`--public` / `SC25_PUBLIC=1`) y aísla cada jugador remoto en un socket loopback dedicado (`127.0.1.X` con fallback a `127.0.0.1:0`). |
-| `crates/sc25-host-gui` | Disponible | Aplicación gráfica ligera para Windows (`eframe`/`egui`) con estética Carbon OLED + cobre, sin consola negra, idioma ES/EN, copia automática al portapapeles e interruptor en vivo para mostrar u ocultar la partida en [sc25-web.pages.dev](https://sc25-web.pages.dev/). |
+| `crates/sc25-host` | Disponible | Motor desacoplado (`HostCommand`/`HostStatus`) y agente CLI ligero en `tokio` que autodetecta Survivalcraft 2.5 (`127.0.0.1:40200..=40209`), detecta cierre de mundo automáticamente, soporta lista pública y contraseña compartida en vivo, y aísla cada jugador remoto en un socket loopback dedicado. |
+| `crates/sc25-host-gui` | Disponible | Aplicación gráfica ligera para Windows (`eframe`/`egui`) con estética Carbon OLED + cobre, sin consola negra, idioma ES/EN, copia automática al portapapeles e interruptor en vivo para [sc25-web.pages.dev](https://sc25-web.pages.dev/). |
+| `crates/sc25-host-jni` | Disponible | Puente nativo Rust (`cdylib` + `rlib`) que expone `sc25-host` por JNI (`Sc25HostNative`) con runtime ligero de 2 hilos y serialización JSON manual sin `serde`. |
+| `android/` | Disponible | App nativa Android en Kotlin + Jetpack Compose (`com.elomar3.sc25host`, `minSdk 26`, `targetSdk 35`) con servicio en primer plano (`specialUse`), `WifiLock`/`WakeLock`, notificación con botones **Copiar dirección** y **Detener**, y estética Carbon OLED + cobre (ES/EN). |
 
 ---
 
@@ -53,11 +70,20 @@ El proyecto está organizado como un workspace de Cargo con cero dependencias pe
 | **Fase 2** | Túnel UDP-sobre-UDP MVP (`sc25-relay` + `sc25-host`) con mapeo 1:1 de sockets por peer | **Completada** |
 | **Fase 3** | Pulido UX de `sc25-host` (doble clic, portapapeles, aislamiento loopback), despliegue `systemd` 24/7 y CI/Release automático | **Completada** |
 | **Fase 4** | Directorio de partidas públicas opt-in (`--public`) y endpoint HTTP `/api/rooms` integrado con [sc25-web.pages.dev](https://sc25-web.pages.dev/) | **Completada** |
-| **Fase 5** | Motor desacoplado en `sc25-host` (eventos/comandos en vivo) y aplicación gráfica ligera para Windows (`sc25-host-gui`) | **Completada** |
+| **Fase 5** | Motor desacoplado en `sc25-host` (eventos/comandos en vivo, detección de cierre de mundo y contraseña pública) y app gráfica Windows (`sc25-host-gui`) | **Completada** |
+| **Fase 6** | Puente nativo JNI (`sc25-host-jni`) y app nativa Android en Kotlin + Jetpack Compose (`android/`) | **Completada** |
 
 ---
 
 ## Uso rápido
+
+### Para anfitriones en Android (App nativa)
+
+Descarga **`sc25-host-android.apk`** desde [Releases](https://github.com/ElOmar3/sc25-relay/releases) (o el artifact de CI `sc25-host-android-debug` para pruebas):
+
+1. Abre **SC25 Host** y pulsa **"Iniciar anfitrión"** (permite notificaciones y exclusión de optimización de batería si Android lo sugiere).
+2. Abre **Survivalcraft 2.5** y entra a tu mundo con el multijugador activado.
+3. En cuanto aparezca la notificación persistente **"En línea"**, pulsa **"Copiar dirección"** sin salir del juego y compártela con tus amigos.
 
 ### Para anfitriones en Windows (App gráfica recomendada)
 
@@ -67,16 +93,10 @@ La descarga recomendada para jugadores en Windows es **`sc25-host-gui-windows-x8
 2. Abre **`sc25-host-gui-windows-x86_64.exe`** (sin consola negra, con interfaz en español/inglés):
    - Detecta automáticamente tu mundo y prepara la dirección lista para compartir.
    - **Copia automáticamente la dirección al portapapeles** y muestra los datos de tu mundo en vivo.
-   - Incluye un interruptor en vivo **"Mostrar en la lista pública"** (apagado por defecto) para aparecer u ocultarte al instante en **[https://sc25-web.pages.dev/](https://sc25-web.pages.dev/)** sin desconectar a nadie.
+   - Incluye interruptor en vivo **"Mostrar en la lista pública"** (apagado por defecto) y opción para compartir contraseña si tu mundo tiene clave, sincronizado en **[https://sc25-web.pages.dev/](https://sc25-web.pages.dev/)** sin desconectar a nadie.
 3. Comparte la dirección con tus amigos para que la peguen en *Join Game → Server Address*.
 
 ### Para usuarios avanzados / scripts (CLI `sc25-host`)
-
-1. Abre **Survivalcraft 2.5** y entra a tu mundo con multijugador activo.
-2. Ejecuta `sc25-host.exe` (doble clic o desde consola):
-   - Se conecta automáticamente al relay por defecto **`relay.laniatek.online:40199`** (configurable con `--relay <HOST:PUERTO>` o la variable de entorno `SC25_RELAY`).
-   - Autodetecta tu mundo local en `127.0.0.1:40200..=40209`, muestra la dirección `IP:PUERTO` y la copia al portapapeles en Windows (desactivable con `--no-clipboard`).
-3. *(Opcional)* Para publicar desde consola en **[https://sc25-web.pages.dev/](https://sc25-web.pages.dev/)**, inicia con `--public` (o `SC25_PUBLIC=1`).
 
 ```bash
 # Uso directo en modo privado (relay por defecto: relay.laniatek.online:40199)
@@ -84,6 +104,9 @@ sc25-host
 
 # Publicar la partida en el directorio público web (https://sc25-web.pages.dev/)
 sc25-host --public
+
+# Publicar con contraseña compartida en el listado público
+sc25-host --public --public-password "tuclave"
 
 # Usar otro relay por flag o variable de entorno SC25_RELAY
 sc25-host --relay 203.0.113.10:40199
@@ -101,10 +124,14 @@ Consulta la guía paso a paso (servicio `systemd` endurecido, firewall `ufw`/`ip
 
 ## Compilación y prueba local
 
-### Requisitos
+### Workspace Rust
 
-- [Rust](https://www.rust-lang.org/) (toolchain estable `1.75+`).
-- Una partida abierta/hosteando en **Survivalcraft 2.5** para pruebas en vivo.
+```bash
+# Ejecutar suite completa de pruebas, formato y lints del workspace
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test --all-targets
+```
 
 ### Túnel local extremo a extremo (`sc25-relay` + `sc25-host` + `sc25-probe`)
 
@@ -119,29 +146,40 @@ cargo run -p sc25-host -- --relay 127.0.0.1:40199
 cargo run -p sc25-probe -- --target 127.0.0.1:41000 --hex
 ```
 
-También puedes fijar manualmente el puerto local de Survivalcraft 2.5 (con o sin espera `SCSI`):
+### Compilación local de la app Android
+
+Requisitos: JDK 17, Android SDK (API 35), Android NDK, `cargo-ndk` y los targets Rust de Android:
 
 ```bash
-cargo run -p sc25-host -- --relay 127.0.0.1:40199 --local-port 40200
-cargo run -p sc25-host -- --relay 127.0.0.1:40199 --local-port 40200 --no-wait
+# 1. Instalar targets y cargo-ndk (una sola vez)
+rustup target add aarch64-linux-android armv7-linux-androideabi
+cargo install cargo-ndk
+
+# 2. Compilar librerías nativas (.so) para arm64-v8a y armeabi-v7a
+cargo ndk -t arm64-v8a -t armeabi-v7a -p 26 -o android/app/src/main/jniLibs build -p sc25-host-jni
+
+# 3. Ejecutar pruebas unitarias Kotlin y generar el APK debug
+cd android
+gradle testDebugUnitTest assembleDebug
+# Salida: android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
-### Comandos de `sc25-probe` y verificación
+### Firma de producción en GitHub Actions (Release APK)
 
-```bash
-# Escanear automáticamente 127.0.0.1:40200..=40209 (sondeo dirigido, timeout 1.5 s)
-cargo run -p sc25-probe
+Para que el workflow `release.yml` firme `sc25-host-android.apk` con tu llave oficial de release (en lugar de firma debug de respaldo):
 
-# Incluir volcado hexadecimal completo de cada datagrama recibido
-cargo run -p sc25-probe -- --hex
+1. Genera tu keystore una sola vez:
+   ```bash
+   keytool -genkeypair -v -keystore sc25-host-release.jks -alias sc25host \
+     -keyalg RSA -keysize 2048 -validity 10000
+   ```
+2. Codifica el keystore a Base64 y configura estos 4 secretos en **Settings → Secrets and variables → Actions** del repositorio:
+   - `ANDROID_KEYSTORE_BASE64`: contenido de `sc25-host-release.jks` en Base64 (una sola línea).
+   - `ANDROID_KEYSTORE_PASSWORD`: contraseña del keystore.
+   - `ANDROID_KEY_ALIAS`: alias de la llave (ej. `sc25host`).
+   - `ANDROID_KEY_PASSWORD`: contraseña de la llave.
 
-# Sondear un endpoint específico (IPv4 o IPv6; si se omite puerto usa 40200)
-cargo run -p sc25-probe -- --target 127.0.0.1:40200 --hex
-
-# Ejecutar suite completa de pruebas (unitarias + integración UDP) y lints del workspace
-cargo test --all-targets
-cargo clippy --all-targets -- -D warnings
-```
+*(Nunca subas archivos `.jks` ni `.keystore` al repositorio.)*
 
 ---
 

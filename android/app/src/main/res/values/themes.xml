@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.SC25Host" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/carbon_bg</item>
+        <item name="android:statusBarColor">@color/carbon_bg</item>
+        <item name="android:navigationBarColor">@color/carbon_bg</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>

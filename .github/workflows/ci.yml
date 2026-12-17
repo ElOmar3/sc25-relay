@@ -51,3 +51,70 @@ jobs:
       - name: Run test suite (Windows full workspace incl. GUI)
         if: matrix.os == 'windows-latest'
         run: cargo test --workspace --all-targets
+
+  android:
+    name: Android JNI (.so), Kotlin unit tests & debug APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain with Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@cargo-ndk
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Resolve Android SDK and NDK
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
+          NDK_PATH="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$NDK_PATH" ] && [ -d "${SDK_ROOT}/ndk" ]; then
+            NDK_PATH="$(find "${SDK_ROOT}/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          fi
+          if [ -z "$NDK_PATH" ] || [ ! -d "$NDK_PATH" ]; then
+            yes | "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"
+            NDK_PATH="${SDK_ROOT}/ndk/27.2.12479018"
+          fi
+          echo "ANDROID_NDK_HOME=${NDK_PATH}" >> "$GITHUB_ENV"
+          echo "Using ANDROID_HOME=${SDK_ROOT} and ANDROID_NDK_HOME=${NDK_PATH}"
+
+      - name: Build native JNI libraries (arm64-v8a & armeabi-v7a)
+        run: |
+          cargo ndk -t arm64-v8a -t armeabi-v7a -p 26 \
+            -o android/app/src/main/jniLibs \
+            build -p sc25-host-jni
+          ls -lh android/app/src/main/jniLibs/arm64-v8a/libsc25_host_jni.so
+          ls -lh android/app/src/main/jniLibs/armeabi-v7a/libsc25_host_jni.so
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.11.1
+
+      - name: Run Kotlin unit tests and build debug APK
+        working-directory: android
+        run: gradle testDebugUnitTest assembleDebug --stacktrace
+
+      - name: Report debug APK size
+        run: ls -lh android/app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Upload debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sc25-host-android-debug
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error

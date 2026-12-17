@@ -1,0 +1,17 @@
+[package]
+name = "sc25-host-jni"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "JNI native bridge exposing the decoupled sc25-host engine to Android"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+jni = "0.21"
+sc25-host = { path = "../sc25-host" }
+tokio.workspace = true
+
+[lints]
+workspace = true

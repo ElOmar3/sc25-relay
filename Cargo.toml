@@ -6,6 +6,7 @@ members = [
     "crates/sc25-relay",
     "crates/sc25-host",
     "crates/sc25-host-gui",
+    "crates/sc25-host-jni",
 ]
 
 [workspace.package]
