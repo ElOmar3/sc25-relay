@@ -1,0 +1,12 @@
+[package]
+name = "sc25-probe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Live UDP discovery probe CLI for Survivalcraft 2.5 servers"
+
+[dependencies]
+sc25-proto = { path = "../sc25-proto" }
+
+[lints]
+workspace = true

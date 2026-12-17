@@ -1,0 +1,11 @@
+[package]
+name = "sc25-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Survivalcraft 2.5 native UDP discovery protocol (SCDQ/SCSI) and UDP-over-UDP tunnel wire format"
+
+[dependencies]
+
+[lints]
+workspace = true

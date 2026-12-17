@@ -1,0 +1,11 @@
+/target
+**/*.rs.bk
+.local/
+reports/
+sc25_inspect/
+*.exe
+*.apk
+*.pcap
+*.etl
+.env
+.env.*
