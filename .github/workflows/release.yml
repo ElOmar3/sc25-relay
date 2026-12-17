@@ -13,7 +13,7 @@ env:
 
 jobs:
   build-windows:
-    name: Build Windows x86_64 (sc25-host, sc25-probe)
+    name: Build Windows x86_64 (sc25-host-gui, sc25-host, sc25-probe)
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -26,12 +26,13 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Build release binaries
-        run: cargo build --release --locked -p sc25-host -p sc25-probe
+        run: cargo build --release --locked -p sc25-host-gui -p sc25-host -p sc25-probe
 
       - name: Stage release binaries
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/release/sc25-host-gui.exe dist/sc25-host-gui-windows-x86_64.exe
           Copy-Item target/release/sc25-host.exe dist/sc25-host-windows-x86_64.exe
           Copy-Item target/release/sc25-probe.exe dist/sc25-probe-windows-x86_64.exe
 

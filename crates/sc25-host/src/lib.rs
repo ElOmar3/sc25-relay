@@ -4,15 +4,17 @@
 //! - Autodetect a running local Survivalcraft 2.5 world on `127.0.0.1:40200..=40209` via
 //!   directed `SCDQ` probes (unless `--local-port` + `--no-wait` is specified).
 //! - Register a public UDP tunnel endpoint with `sc25-relay` (defaulting to
-//!   `relay.laniatek.online:40199`), display the exact numeric `IPv4:PORT` address ready to paste
-//!   into Survivalcraft 2.5's *Server Address* field, and optionally copy it to the Windows clipboard.
+//!   `relay.laniatek.online:40199`), expose live status snapshots (`HostStatus`), accept live
+//!   control commands (`HostCommand::SetPublic`, `HostCommand::Shutdown`), and optionally copy
+//!   the assigned `IPv4:PORT` address to the Windows clipboard.
 //! - Maintain a dedicated local ephemeral UDP socket per remote `peer_id` (preferring an isolated
 //!   loopback IP in `127.0.1.X`/`127.0.2.X` with automatic fallback to `127.0.0.1:0`) so
 //!   Survivalcraft 2.5 tracks every player independently with full endpoint stickiness.
 //! - Keep the tunnel alive with periodic `KeepAlive` / `KeepAliveAck` probes, automatically
-//!   re-registering if 3 consecutive ACKs are missed, and sending `Unregister` on Ctrl+C.
+//!   re-registering if 3 consecutive ACKs are missed, and sending `Unregister` on clean shutdown.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,7 +29,7 @@ use sc25_proto::tunnel::{
     MAX_TUNNEL_DATAGRAM_LEN,
 };
 use tokio::net::{lookup_host, UdpSocket};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 /// Default public relay control endpoint used when `--relay` and `SC25_RELAY` are omitted.
@@ -44,9 +46,9 @@ pub const DEFAULT_DETECT_PROBE_WINDOW: Duration = Duration::from_millis(500);
 pub const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 /// Number of consecutive missed `KeepAliveAck`s before automatically re-registering.
 pub const DEFAULT_KEEPALIVE_MISS_THRESHOLD: u32 = 3;
-/// Default interval between local `SCSI` probes when `--public` is enabled.
+/// Default interval between periodic local `SCSI` refreshes while a session is active.
 pub const DEFAULT_META_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
-/// Timeout for each periodic local `SCSI` metadata probe when `--public` is enabled.
+/// Timeout for each periodic local `SCSI` metadata probe.
 pub const DEFAULT_META_PROBE_TIMEOUT: Duration = Duration::from_millis(800);
 /// Consecutive failed local `SCSI` probes before temporarily unpublishing a public room.
 pub const DEFAULT_META_FAIL_THRESHOLD: u32 = 3;
@@ -61,7 +63,152 @@ const UDP_RECV_BUF_LEN: usize = 2048;
 /// Windows `WSAEMSGSIZE` (10040): received datagram exceeded buffer size.
 const WSAEMSGSIZE: i32 = 10040;
 
-/// Runtime configuration for [`run_host`].
+/// Live control commands accepted by the decoupled host engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostCommand {
+    /// Dynamically shows (`true`) or hides (`false`) the room in the public directory
+    /// without restarting the tunnel or disconnecting active players.
+    SetPublic(bool),
+    /// Gracefully closes the active session, sends `Unregister`, and stops the engine.
+    Shutdown,
+}
+
+/// High-level, user-friendly error categories emitted by the host engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FriendlyError {
+    /// Could not resolve or reach the network (likely offline / DNS unavailable).
+    NoInternet,
+    /// The remote service did not respond or is temporarily unavailable.
+    ServiceUnavailable,
+    /// The local game world closed or could not be reached locally.
+    WorldClosed,
+    /// Host configuration validation failed.
+    InvalidConfig,
+}
+
+impl fmt::Display for FriendlyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoInternet => write!(f, "no internet connection"),
+            Self::ServiceUnavailable => write!(f, "service temporarily unavailable"),
+            Self::WorldClosed => write!(f, "local world closed"),
+            Self::InvalidConfig => write!(f, "invalid configuration"),
+        }
+    }
+}
+
+/// Snapshot of an active, shareable host session intended for UIs and FFI consumers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveSessionInfo {
+    /// Exact numeric `IPv4:PORT` address ready to paste into Survivalcraft 2.5 *Server Address*.
+    pub public_address: String,
+    /// Detected world name (empty if started with `--no-wait` before first local probe).
+    pub world_name: String,
+    /// Detected host player name.
+    pub host_name: String,
+    /// Current player count reported by the local game.
+    pub players: u8,
+    /// Maximum player slots reported by the local game.
+    pub max_players: u8,
+    /// Whether the world requires a password to join.
+    pub password_required: bool,
+    /// Game version string reported by the local game (e.g. `"2.5.42.0"`).
+    pub game_version: String,
+    /// Whether this room is currently opted into the public directory.
+    pub is_public: bool,
+    /// Number of currently active tunneled peer connections.
+    pub active_peers: usize,
+}
+
+impl ActiveSessionInfo {
+    fn from_session(
+        public_addr: SocketAddr,
+        server_info: Option<&ServerInfo>,
+        is_public: bool,
+        active_peers: usize,
+    ) -> Self {
+        let mut info = Self {
+            public_address: format_sc25_address(public_addr),
+            world_name: String::new(),
+            host_name: String::new(),
+            players: 0,
+            max_players: 0,
+            password_required: false,
+            game_version: String::new(),
+            is_public,
+            active_peers,
+        };
+        if let Some(world) = server_info {
+            info.apply_server_info(world);
+        }
+        info
+    }
+
+    fn apply_server_info(&mut self, world: &ServerInfo) {
+        self.world_name.clone_from(&world.instance_name);
+        self.host_name.clone_from(&world.host_name);
+        self.players = world.current_players;
+        self.max_players = world.max_players;
+        self.password_required = world.password_required();
+        self.game_version.clone_from(&world.game_version);
+    }
+}
+
+/// Lifecycle state published by the host engine over a `tokio::sync::watch` channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostStatus {
+    /// Waiting for the user to open a multiplayer world in Survivalcraft 2.5.
+    Scanning,
+    /// Local world detected; connecting and registering the tunnel.
+    Connecting,
+    /// Tunnel is live and ready for friends to join.
+    Active(ActiveSessionInfo),
+    /// A recoverable error occurred; callers may display a friendly message and retry.
+    Error(FriendlyError),
+    /// The host engine shut down cleanly.
+    Stopped,
+}
+
+/// Handle to control a running host engine and observe its live [`HostStatus`].
+#[derive(Debug, Clone)]
+pub struct HostHandle {
+    cmd_tx: mpsc::UnboundedSender<HostCommand>,
+    status_rx: watch::Receiver<HostStatus>,
+}
+
+impl HostHandle {
+    /// Sends a live visibility change (`true` = public directory, `false` = private).
+    pub fn set_public(&self, public: bool) -> bool {
+        self.cmd_tx.send(HostCommand::SetPublic(public)).is_ok()
+    }
+
+    /// Requests a graceful shutdown (unregisters the room immediately).
+    pub fn shutdown(&self) -> bool {
+        self.cmd_tx.send(HostCommand::Shutdown).is_ok()
+    }
+
+    /// Returns a cloned snapshot of the current [`HostStatus`].
+    pub fn status(&self) -> HostStatus {
+        self.status_rx.borrow().clone()
+    }
+
+    /// Returns a watch receiver for subscribing to live [`HostStatus`] updates.
+    pub fn subscribe(&self) -> watch::Receiver<HostStatus> {
+        self.status_rx.clone()
+    }
+}
+
+/// Spawns the host engine onto the current Tokio runtime and returns a [`HostHandle`]
+/// alongside its background task [`JoinHandle`].
+pub fn spawn_host_engine(config: HostConfig) -> (HostHandle, JoinHandle<io::Result<()>>) {
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (status_tx, status_rx) = watch::channel(HostStatus::Scanning);
+    let join_handle =
+        tokio::spawn(async move { run_host_with_control(config, cmd_rx, status_tx, None).await });
+    (HostHandle { cmd_tx, status_rx }, join_handle)
+}
+
+/// Runtime configuration for [`run_host`] and [`run_host_with_control`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostConfig {
     /// Relay address as `host:port` or `ip:port` (e.g. `127.0.0.1:40199`).
@@ -74,6 +221,12 @@ pub struct HostConfig {
     pub copy_to_clipboard: bool,
     /// Opt-in flag to publish this room's sanitized `SCSI` metadata to the relay's public directory.
     pub public_listing: bool,
+    /// Whether to print human-readable status banners and logs to stdout/stderr.
+    /// Defaults to `true` for CLI compatibility; GUI/FFI callers should set this to `false`.
+    pub emit_console_logs: bool,
+    /// Optional cap on consecutive registration attempts before emitting
+    /// `HostStatus::Error(FriendlyError::ServiceUnavailable)`. `None` retries indefinitely.
+    pub max_register_attempts: Option<u32>,
     /// Interval between autodetection scans.
     pub detect_interval: Duration,
     /// Timeout per single discovery probe window.
@@ -82,11 +235,11 @@ pub struct HostConfig {
     pub keepalive_interval: Duration,
     /// Consecutive missed `KeepAliveAck`s before re-registering.
     pub keepalive_miss_threshold: u32,
-    /// Interval between local `SCSI` metadata refreshes when `public_listing` is enabled.
+    /// Interval between periodic local `SCSI` refreshes while active.
     pub meta_refresh_interval: Duration,
-    /// Timeout per local `SCSI` metadata probe when `public_listing` is enabled.
+    /// Timeout per local `SCSI` metadata probe.
     pub meta_probe_timeout: Duration,
-    /// Consecutive failed local `SCSI` probes before temporarily hiding the room from the directory.
+    /// Consecutive failed local `SCSI` probes before temporarily hiding a public room.
     pub meta_fail_threshold: u32,
     /// Local inactivity timeout after which a peer's local UDP socket is closed.
     pub local_peer_timeout: Duration,
@@ -105,6 +258,8 @@ impl HostConfig {
             no_wait: false,
             copy_to_clipboard: true,
             public_listing: false,
+            emit_console_logs: true,
+            max_register_attempts: None,
             detect_interval: DEFAULT_DETECT_INTERVAL,
             detect_probe_window: DEFAULT_DETECT_PROBE_WINDOW,
             keepalive_interval: DEFAULT_KEEPALIVE_INTERVAL,
@@ -130,6 +285,11 @@ impl HostConfig {
         }
         if self.no_wait && self.local_port.is_none() {
             return Err(String::from("--no-wait requires --local-port <PORT>"));
+        }
+        if let Some(attempts) = self.max_register_attempts {
+            if attempts == 0 {
+                return Err(String::from("max_register_attempts must be > 0"));
+            }
         }
         if self.keepalive_interval.is_zero() {
             return Err(String::from("keepalive_interval must be > 0"));
@@ -326,6 +486,10 @@ fn parse_port_arg(raw: &str) -> Result<u16, String> {
 
 /// Resolves the relay address string, preferring IPv4 for Survivalcraft 2.5 compatibility.
 pub async fn resolve_relay_addr(relay: &str) -> io::Result<SocketAddr> {
+    resolve_relay_addr_inner(relay, true).await
+}
+
+async fn resolve_relay_addr_inner(relay: &str, emit_logs: bool) -> io::Result<SocketAddr> {
     let resolved: Vec<SocketAddr> = lookup_host(relay).await?.collect();
     if resolved.is_empty() {
         return Err(io::Error::new(
@@ -339,9 +503,11 @@ pub async fn resolve_relay_addr(relay: &str) -> io::Result<SocketAddr> {
     }
 
     let first = resolved[0];
-    println!(
-        "[host] WARNING: relay '{relay}' resolved only to IPv6 ({first}). Survivalcraft 2.5 requires numeric addresses and players on IPv4-only networks will not be able to connect."
-    );
+    if emit_logs {
+        println!(
+            "[host] WARNING: relay '{relay}' resolved only to IPv6 ({first}). Survivalcraft 2.5 requires numeric addresses and players on IPv4-only networks will not be able to connect."
+        );
+    }
     Ok(first)
 }
 
@@ -362,21 +528,72 @@ pub async fn run_host(
     mut shutdown_rx: watch::Receiver<bool>,
     session_tx: Option<watch::Sender<Option<HostSessionInfo>>>,
 ) -> io::Result<()> {
-    config
-        .validate()
-        .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (status_tx, _status_rx) = watch::channel(HostStatus::Scanning);
 
-    let relay_addr = resolve_relay_addr(&config.relay).await?;
-    println!("[host] relay resolved: {} -> {relay_addr}", config.relay);
+    let forwarder = tokio::spawn(async move {
+        if *shutdown_rx.borrow() {
+            let _ = cmd_tx.send(HostCommand::Shutdown);
+            return;
+        }
+        loop {
+            if shutdown_rx.changed().await.is_err() || *shutdown_rx.borrow() {
+                let _ = cmd_tx.send(HostCommand::Shutdown);
+                break;
+            }
+        }
+    });
 
-    let (local_port, server_info, mut initial_raw_scsi) =
-        match detect_or_wait_local_world(&config, &mut shutdown_rx).await? {
-            Some(found) => found,
-            None => {
-                println!("[host] cancelled before detecting a local world.");
+    let result = run_host_with_control(config, cmd_rx, status_tx, session_tx).await;
+    forwarder.abort();
+    result
+}
+
+/// Runs the decoupled host engine controlled via `cmd_rx` and reporting live state on `status_tx`.
+pub async fn run_host_with_control(
+    config: HostConfig,
+    mut cmd_rx: mpsc::UnboundedReceiver<HostCommand>,
+    status_tx: watch::Sender<HostStatus>,
+    session_tx: Option<watch::Sender<Option<HostSessionInfo>>>,
+) -> io::Result<()> {
+    if let Err(msg) = config.validate() {
+        publish_status(&status_tx, HostStatus::Error(FriendlyError::InvalidConfig));
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, msg));
+    }
+
+    let emit_logs = config.emit_console_logs;
+    let mut is_public = config.public_listing;
+
+    publish_status(&status_tx, HostStatus::Scanning);
+
+    let (local_port, mut server_info, mut initial_raw_scsi) =
+        match detect_or_wait_local_world(&config, &mut cmd_rx, &mut is_public).await {
+            Ok(Some(found)) => found,
+            Ok(None) => {
+                if emit_logs {
+                    println!("[host] cancelled before detecting a local world.");
+                }
+                publish_status(&status_tx, HostStatus::Stopped);
                 return Ok(());
             }
+            Err(err) => {
+                publish_status(&status_tx, HostStatus::Error(FriendlyError::WorldClosed));
+                return Err(err);
+            }
         };
+
+    publish_status(&status_tx, HostStatus::Connecting);
+
+    let relay_addr = match resolve_relay_addr_inner(&config.relay, emit_logs).await {
+        Ok(addr) => addr,
+        Err(err) => {
+            publish_status(&status_tx, HostStatus::Error(FriendlyError::NoInternet));
+            return Err(err);
+        }
+    };
+    if emit_logs {
+        println!("[host] relay resolved: {} -> {relay_addr}", config.relay);
+    }
 
     let local_target = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), local_port);
     let relay_bind = if relay_addr.is_ipv6() {
@@ -384,47 +601,96 @@ pub async fn run_host(
     } else {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
     };
-    let relay_sock = Arc::new(UdpSocket::bind(relay_bind).await?);
+    let relay_sock = match UdpSocket::bind(relay_bind).await {
+        Ok(sock) => Arc::new(sock),
+        Err(err) => {
+            publish_status(
+                &status_tx,
+                HostStatus::Error(FriendlyError::ServiceUnavailable),
+            );
+            return Err(err);
+        }
+    };
 
     // Outer loop handles initial registration and automatic re-registration after relay restarts.
     loop {
-        if *shutdown_rx.borrow() {
+        if drain_pending_commands(&mut cmd_rx, &mut is_public) {
+            publish_status(&status_tx, HostStatus::Stopped);
             break;
         }
 
-        let Some((tunnel_id, token, public_port)) =
-            register_with_backoff(&relay_sock, relay_addr, &config, &mut shutdown_rx).await?
-        else {
-            break;
+        publish_status(&status_tx, HostStatus::Connecting);
+
+        let (tunnel_id, token, public_port) = match register_with_backoff(
+            &relay_sock,
+            relay_addr,
+            &config,
+            &mut cmd_rx,
+            &mut is_public,
+        )
+        .await
+        {
+            Ok(RegisterOutcome::Registered {
+                tunnel_id,
+                token,
+                public_port,
+            }) => (tunnel_id, token, public_port),
+            Ok(RegisterOutcome::Shutdown) => {
+                publish_status(&status_tx, HostStatus::Stopped);
+                break;
+            }
+            Ok(RegisterOutcome::AttemptsExhausted) => {
+                publish_status(
+                    &status_tx,
+                    HostStatus::Error(FriendlyError::ServiceUnavailable),
+                );
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out waiting for tunnel registration",
+                ));
+            }
+            Err(err) => {
+                publish_status(
+                    &status_tx,
+                    HostStatus::Error(FriendlyError::ServiceUnavailable),
+                );
+                return Err(err);
+            }
         };
 
         let public_addr = SocketAddr::new(relay_addr.ip(), public_port);
-        let info = HostSessionInfo {
+        let mut session_info = HostSessionInfo {
             tunnel_id,
             token,
             relay_addr,
             public_addr,
             public_port,
             local_port,
-            public_listing: config.public_listing,
+            public_listing: is_public,
             server_info: server_info.clone(),
         };
 
         let copied_to_clipboard = if config.copy_to_clipboard {
-            let addr_text = format_sc25_address(info.public_addr);
+            let addr_text = format_sc25_address(session_info.public_addr);
             copy_text_to_clipboard_async(addr_text).await
         } else {
             false
         };
 
-        print_tunnel_banner(&info, copied_to_clipboard);
-
-        if let Some(ref tx) = session_tx {
-            let _ = tx.send(Some(info));
+        if emit_logs {
+            print_tunnel_banner(&session_info, copied_to_clipboard);
         }
 
+        if let Some(ref tx) = session_tx {
+            let _ = tx.send(Some(session_info.clone()));
+        }
+
+        let active_info =
+            ActiveSessionInfo::from_session(public_addr, server_info.as_ref(), is_public, 0);
+        publish_status(&status_tx, HostStatus::Active(active_info.clone()));
+
         let session_initial_scsi = initial_raw_scsi.take();
-        let outcome = run_active_session(
+        let outcome = match run_active_session(
             &relay_sock,
             relay_addr,
             local_target,
@@ -432,9 +698,28 @@ pub async fn run_host(
             token,
             session_initial_scsi,
             &config,
-            &mut shutdown_rx,
+            &mut cmd_rx,
+            &mut is_public,
+            &mut server_info,
+            &mut session_info,
+            active_info,
+            &status_tx,
+            session_tx.as_ref(),
         )
-        .await?;
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                if let Some(ref tx) = session_tx {
+                    let _ = tx.send(None);
+                }
+                publish_status(
+                    &status_tx,
+                    HostStatus::Error(FriendlyError::ServiceUnavailable),
+                );
+                return Err(err);
+            }
+        };
 
         if let Some(ref tx) = session_tx {
             let _ = tx.send(None);
@@ -443,16 +728,58 @@ pub async fn run_host(
         match outcome {
             SessionOutcome::Shutdown => {
                 send_unregister(&relay_sock, relay_addr, tunnel_id, token).await;
-                println!("[host] unregistered tunnel 0x{tunnel_id:08x}; exiting cleanly.");
+                if emit_logs {
+                    println!("[host] unregistered tunnel 0x{tunnel_id:08x}; exiting cleanly.");
+                }
+                publish_status(&status_tx, HostStatus::Stopped);
                 break;
             }
             SessionOutcome::Reconnect => {
-                println!("[host] re-registering tunnel with relay {relay_addr}...");
+                if emit_logs {
+                    println!("[host] re-registering tunnel with relay {relay_addr}...");
+                }
             }
         }
     }
 
     Ok(())
+}
+
+fn publish_status(status_tx: &watch::Sender<HostStatus>, next: HostStatus) {
+    status_tx.send_if_modified(|current| {
+        if *current == next {
+            false
+        } else {
+            *current = next;
+            true
+        }
+    });
+}
+
+/// Drains any already-queued commands. Returns `true` if shutdown was requested or the channel closed.
+fn drain_pending_commands(
+    cmd_rx: &mut mpsc::UnboundedReceiver<HostCommand>,
+    is_public: &mut bool,
+) -> bool {
+    loop {
+        match cmd_rx.try_recv() {
+            Ok(HostCommand::SetPublic(val)) => *is_public = val,
+            Ok(HostCommand::Shutdown) | Err(mpsc::error::TryRecvError::Disconnected) => {
+                return true;
+            }
+            Err(mpsc::error::TryRecvError::Empty) => return false,
+        }
+    }
+}
+
+enum RegisterOutcome {
+    Registered {
+        tunnel_id: u32,
+        token: u64,
+        public_port: u16,
+    },
+    Shutdown,
+    AttemptsExhausted,
 }
 
 enum SessionOutcome {
@@ -462,73 +789,94 @@ enum SessionOutcome {
 
 async fn detect_or_wait_local_world(
     config: &HostConfig,
-    shutdown_rx: &mut watch::Receiver<bool>,
+    cmd_rx: &mut mpsc::UnboundedReceiver<HostCommand>,
+    is_public: &mut bool,
 ) -> io::Result<Option<(u16, Option<ServerInfo>, Option<Vec<u8>>)>> {
+    if drain_pending_commands(cmd_rx, is_public) {
+        return Ok(None);
+    }
+
     if config.no_wait {
         if let Some(port) = config.local_port {
-            println!(
-                "[host] --no-wait enabled; forwarding directly to 127.0.0.1:{port} without prior SCSI check."
-            );
+            if config.emit_console_logs {
+                println!(
+                    "[host] --no-wait enabled; forwarding directly to 127.0.0.1:{port} without prior SCSI check."
+                );
+            }
             return Ok(Some((port, None, None)));
         }
     }
 
     let ports: Vec<u16> = match config.local_port {
         Some(port) => {
-            println!(
-                "[host] waiting for Survivalcraft 2.5 world on 127.0.0.1:{port} (SCDQ flag=0 every {}s)...",
-                config.detect_interval.as_secs()
-            );
+            if config.emit_console_logs {
+                println!(
+                    "[host] waiting for Survivalcraft 2.5 world on 127.0.0.1:{port} (SCDQ flag=0 every {}s)...",
+                    config.detect_interval.as_secs()
+                );
+            }
             vec![port]
         }
         None => {
-            println!(
-                "[host] scanning 127.0.0.1:{PORT_SCAN_START}..={PORT_SCAN_END} for an active Survivalcraft 2.5 world (every {}s)...",
-                config.detect_interval.as_secs()
-            );
+            if config.emit_console_logs {
+                println!(
+                    "[host] scanning 127.0.0.1:{PORT_SCAN_START}..={PORT_SCAN_END} for an active Survivalcraft 2.5 world (every {}s)...",
+                    config.detect_interval.as_secs()
+                );
+            }
             (PORT_SCAN_START..=PORT_SCAN_END).collect()
         }
     };
 
     loop {
-        if *shutdown_rx.borrow() {
+        if drain_pending_commands(cmd_rx, is_public) {
             return Ok(None);
         }
 
         if let Some((port, info, raw_scsi)) =
-            probe_local_ports(&ports, config.detect_probe_window, shutdown_rx).await?
+            probe_local_ports_with_cmd(&ports, config.detect_probe_window, cmd_rx, is_public)
+                .await?
         {
-            println!(
-                "[host] detected Survivalcraft 2.5 world '{}' on 127.0.0.1:{port} (v{}, players {}/{}, password={})",
-                info.instance_name,
-                info.game_version,
-                info.current_players,
-                info.max_players,
-                if info.password_required() { "yes" } else { "no" }
-            );
+            if config.emit_console_logs {
+                println!(
+                    "[host] detected Survivalcraft 2.5 world '{}' on 127.0.0.1:{port} (v{}, players {}/{}, password={})",
+                    info.instance_name,
+                    info.game_version,
+                    info.current_players,
+                    info.max_players,
+                    if info.password_required() { "yes" } else { "no" }
+                );
+            }
             return Ok(Some((port, Some(info), Some(raw_scsi))));
         }
 
-        if *shutdown_rx.borrow() {
+        if drain_pending_commands(cmd_rx, is_public) {
             return Ok(None);
         }
 
-        tokio::select! {
-            biased;
-            changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
-                    return Ok(None);
+        let sleep = tokio::time::sleep(config.detect_interval);
+        tokio::pin!(sleep);
+
+        loop {
+            tokio::select! {
+                biased;
+                cmd = cmd_rx.recv() => {
+                    match cmd {
+                        Some(HostCommand::SetPublic(val)) => *is_public = val,
+                        Some(HostCommand::Shutdown) | None => return Ok(None),
+                    }
                 }
+                _ = &mut sleep => break,
             }
-            _ = tokio::time::sleep(config.detect_interval) => {}
         }
     }
 }
 
-async fn probe_local_ports(
+async fn probe_local_ports_with_cmd(
     ports: &[u16],
     window: Duration,
-    shutdown_rx: &mut watch::Receiver<bool>,
+    cmd_rx: &mut mpsc::UnboundedReceiver<HostCommand>,
+    is_public: &mut bool,
 ) -> io::Result<Option<(u16, ServerInfo, Vec<u8>)>> {
     let sock = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await?;
     let echo_time = current_unix_secs_f64();
@@ -544,7 +892,58 @@ async fn probe_local_ports(
     let mut recv_buf = [0u8; UDP_RECV_BUF_LEN];
 
     loop {
-        if *shutdown_rx.borrow() {
+        let sleep = tokio::time::sleep_until(deadline);
+        tokio::pin!(sleep);
+
+        tokio::select! {
+            biased;
+            cmd = cmd_rx.recv() => {
+                match cmd {
+                    Some(HostCommand::SetPublic(val)) => *is_public = val,
+                    Some(HostCommand::Shutdown) | None => return Ok(None),
+                }
+            }
+            _ = &mut sleep => {
+                return Ok(None);
+            }
+            recv = sock.recv_from(&mut recv_buf) => {
+                match recv {
+                    Ok((len, src)) => {
+                        if src.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST) || !ports.contains(&src.port()) {
+                            continue;
+                        }
+                        if let Ok(info) = parse_scsi(&recv_buf[..len]) {
+                            return Ok(Some((src.port(), info, recv_buf[..len].to_vec())));
+                        }
+                    }
+                    Err(err) if is_ignorable_udp_error(&err) => continue,
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+    }
+}
+
+async fn probe_local_ports_with_stop(
+    ports: &[u16],
+    window: Duration,
+    stop_rx: &mut watch::Receiver<bool>,
+) -> io::Result<Option<(u16, ServerInfo, Vec<u8>)>> {
+    let sock = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await?;
+    let echo_time = current_unix_secs_f64();
+    let scdq = build_scdq(DiscoveryFlag::Directed, echo_time)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
+
+    for &port in ports {
+        let target = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+        let _ = sock.send_to(&scdq, target).await;
+    }
+
+    let deadline = tokio::time::Instant::now() + window;
+    let mut recv_buf = [0u8; UDP_RECV_BUF_LEN];
+
+    loop {
+        if *stop_rx.borrow() {
             return Ok(None);
         }
 
@@ -553,8 +952,8 @@ async fn probe_local_ports(
 
         tokio::select! {
             biased;
-            changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
+            changed = stop_rx.changed() => {
+                if changed.is_err() || *stop_rx.borrow() {
                     return Ok(None);
                 }
             }
@@ -583,8 +982,9 @@ async fn register_with_backoff(
     relay_sock: &UdpSocket,
     relay_addr: SocketAddr,
     config: &HostConfig,
-    shutdown_rx: &mut watch::Receiver<bool>,
-) -> io::Result<Option<(u32, u64, u16)>> {
+    cmd_rx: &mut mpsc::UnboundedReceiver<HostCommand>,
+    is_public: &mut bool,
+) -> io::Result<RegisterOutcome> {
     let mut backoff = config.register_retry_initial;
     let mut send_buf = [0u8; MAX_TUNNEL_DATAGRAM_LEN];
     let mut recv_buf = [0u8; UDP_RECV_BUF_LEN];
@@ -596,12 +996,12 @@ async fn register_with_backoff(
     let mut attempt: u32 = 0;
 
     loop {
-        if *shutdown_rx.borrow() {
-            return Ok(None);
+        if drain_pending_commands(cmd_rx, is_public) {
+            return Ok(RegisterOutcome::Shutdown);
         }
 
         attempt = attempt.saturating_add(1);
-        if attempt > 1 {
+        if attempt > 1 && config.emit_console_logs {
             println!("[host] retrying tunnel registration (attempt #{attempt})...");
         }
 
@@ -609,7 +1009,7 @@ async fn register_with_backoff(
             .send_to(&send_buf[..register_len], relay_addr)
             .await
         {
-            if !is_ignorable_udp_error(&err) {
+            if !is_ignorable_udp_error(&err) && config.emit_console_logs {
                 eprintln!("[host] warning: failed sending Register to {relay_addr}: {err}");
             }
         }
@@ -622,9 +1022,10 @@ async fn register_with_backoff(
 
             tokio::select! {
                 biased;
-                changed = shutdown_rx.changed() => {
-                    if changed.is_err() || *shutdown_rx.borrow() {
-                        return Ok(None);
+                cmd = cmd_rx.recv() => {
+                    match cmd {
+                        Some(HostCommand::SetPublic(val)) => *is_public = val,
+                        Some(HostCommand::Shutdown) | None => return Ok(RegisterOutcome::Shutdown),
                     }
                 }
                 _ = &mut sleep => {
@@ -642,23 +1043,36 @@ async fn register_with_backoff(
                                     token,
                                     public_port,
                                 }) if tunnel_id != 0 && public_port != 0 => {
-                                    return Ok(Some((tunnel_id, token, public_port)));
+                                    return Ok(RegisterOutcome::Registered {
+                                        tunnel_id,
+                                        token,
+                                        public_port,
+                                    });
                                 }
                                 Ok(TunnelMessage::RegisterReject { reason }) => {
-                                    eprintln!(
-                                        "[host] relay rejected registration: {} (code={reason}); retrying in {} ms",
-                                        reject_reason_str(reason),
-                                        backoff.as_millis()
-                                    );
+                                    if config.emit_console_logs {
+                                        eprintln!(
+                                            "[host] relay rejected registration: {} (code={reason}); retrying in {} ms",
+                                            reject_reason_str(reason),
+                                            backoff.as_millis()
+                                        );
+                                    }
                                     // Wait remaining backoff before trying again.
-                                    tokio::select! {
-                                        biased;
-                                        changed = shutdown_rx.changed() => {
-                                            if changed.is_err() || *shutdown_rx.borrow() {
-                                                return Ok(None);
+                                    let wait_sleep = tokio::time::sleep_until(deadline);
+                                    tokio::pin!(wait_sleep);
+                                    loop {
+                                        tokio::select! {
+                                            biased;
+                                            cmd = cmd_rx.recv() => {
+                                                match cmd {
+                                                    Some(HostCommand::SetPublic(val)) => *is_public = val,
+                                                    Some(HostCommand::Shutdown) | None => {
+                                                        return Ok(RegisterOutcome::Shutdown);
+                                                    }
+                                                }
                                             }
+                                            _ = &mut wait_sleep => break,
                                         }
-                                        _ = tokio::time::sleep_until(deadline) => {}
                                     }
                                     break;
                                 }
@@ -669,6 +1083,12 @@ async fn register_with_backoff(
                         Err(err) => return Err(err),
                     }
                 }
+            }
+        }
+
+        if let Some(max_attempts) = config.max_register_attempts {
+            if attempt >= max_attempts {
+                return Ok(RegisterOutcome::AttemptsExhausted);
             }
         }
 
@@ -693,26 +1113,34 @@ async fn run_active_session(
     token: u64,
     initial_raw_scsi: Option<Vec<u8>>,
     config: &HostConfig,
-    shutdown_rx: &mut watch::Receiver<bool>,
+    cmd_rx: &mut mpsc::UnboundedReceiver<HostCommand>,
+    is_public: &mut bool,
+    server_info: &mut Option<ServerInfo>,
+    session_info: &mut HostSessionInfo,
+    mut active_info: ActiveSessionInfo,
+    status_tx: &watch::Sender<HostStatus>,
+    session_tx: Option<&watch::Sender<Option<HostSessionInfo>>>,
 ) -> io::Result<SessionOutcome> {
     let session_start = Instant::now();
+    let emit_logs = config.emit_console_logs;
     let mut peers: HashMap<u16, PeerSocketHandle> = HashMap::new();
 
-    let meta_task = if config.public_listing {
-        Some(spawn_public_meta_task(
-            Arc::clone(relay_sock),
-            relay_addr,
-            local_target,
-            tunnel_id,
-            token,
-            initial_raw_scsi,
-            config.meta_refresh_interval,
-            config.meta_probe_timeout,
-            config.meta_fail_threshold,
-        ))
-    } else {
-        None
-    };
+    let (public_tx, public_rx) = watch::channel(*is_public);
+    let (world_update_tx, mut world_update_rx) = mpsc::unbounded_channel();
+    let (meta_stop_tx, meta_handle) = spawn_world_meta_task(
+        Arc::clone(relay_sock),
+        relay_addr,
+        local_target,
+        tunnel_id,
+        token,
+        initial_raw_scsi,
+        public_rx,
+        world_update_tx,
+        config.meta_refresh_interval,
+        config.meta_probe_timeout,
+        config.meta_fail_threshold,
+        emit_logs,
+    );
 
     let mut keepalive_tick = tokio::time::interval(config.keepalive_interval);
     keepalive_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -732,30 +1160,52 @@ async fn run_active_session(
     let mut send_buf = [0u8; MAX_TUNNEL_DATAGRAM_LEN];
 
     let outcome = loop {
-        if *shutdown_rx.borrow() {
-            break SessionOutcome::Shutdown;
-        }
-
         tokio::select! {
             biased;
-            changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
-                    break SessionOutcome::Shutdown;
+            cmd = cmd_rx.recv() => {
+                match cmd {
+                    Some(HostCommand::Shutdown) | None => {
+                        break SessionOutcome::Shutdown;
+                    }
+                    Some(HostCommand::SetPublic(new_public)) => {
+                        if *is_public != new_public {
+                            *is_public = new_public;
+                            let _ = public_tx.send(new_public);
+                            active_info.is_public = new_public;
+                            session_info.public_listing = new_public;
+                            publish_status(status_tx, HostStatus::Active(active_info.clone()));
+                            if let Some(tx) = session_tx {
+                                let _ = tx.send(Some(session_info.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+            maybe_world = world_update_rx.recv() => {
+                if let Some(updated_world) = maybe_world {
+                    active_info.apply_server_info(&updated_world);
+                    *server_info = Some(updated_world.clone());
+                    session_info.server_info = Some(updated_world);
+                    publish_status(status_tx, HostStatus::Active(active_info.clone()));
                 }
             }
             _ = keepalive_tick.tick() => {
                 if pending_ack {
                     missed_acks = missed_acks.saturating_add(1);
                     if missed_acks >= config.keepalive_miss_threshold {
-                        eprintln!(
-                            "[host] WARNING: missed {missed_acks} consecutive KeepAliveAck(s) from {relay_addr}; tunnel lost or relay restarted."
-                        );
+                        if emit_logs {
+                            eprintln!(
+                                "[host] WARNING: missed {missed_acks} consecutive KeepAliveAck(s) from {relay_addr}; tunnel lost or relay restarted."
+                            );
+                        }
                         break SessionOutcome::Reconnect;
                     }
-                    eprintln!(
-                        "[host] warning: missed KeepAliveAck ({missed_acks}/{})",
-                        config.keepalive_miss_threshold
-                    );
+                    if emit_logs {
+                        eprintln!(
+                            "[host] warning: missed KeepAliveAck ({missed_acks}/{})",
+                            config.keepalive_miss_threshold
+                        );
+                    }
                 }
 
                 let ka = TunnelMessage::KeepAlive {
@@ -765,7 +1215,7 @@ async fn run_active_session(
                 };
                 if let Ok(n) = ka.encode(&mut send_buf) {
                     if let Err(err) = relay_sock.send_to(&send_buf[..n], relay_addr).await {
-                        if !is_ignorable_udp_error(&err) {
+                        if !is_ignorable_udp_error(&err) && emit_logs {
                             eprintln!("[host] warning: KeepAlive send failed: {err}");
                         }
                     }
@@ -786,14 +1236,22 @@ async fn run_active_session(
                     })
                     .collect();
 
+                let mut peers_changed = false;
                 for peer_id in expired {
                     if let Some(handle) = peers.remove(&peer_id) {
+                        peers_changed = true;
                         let active = peers.len();
-                        println!(
-                            "[host] jugador desconectado (peer #{peer_id}, activos: {active})"
-                        );
+                        if emit_logs {
+                            println!(
+                                "[host] jugador desconectado (peer #{peer_id}, activos: {active})"
+                            );
+                        }
                         stop_peer_handle(handle).await;
                     }
+                }
+                if peers_changed {
+                    active_info.active_peers = peers.len();
+                    publish_status(status_tx, HostStatus::Active(active_info.clone()));
                 }
             }
             recv = relay_sock.recv_from(&mut recv_buf) => {
@@ -824,7 +1282,7 @@ async fn run_active_session(
                                 if let Some(peer) = peers.get(&peer_id) {
                                     peer.last_activity_ms.store(now_ms, Ordering::Relaxed);
                                     if let Err(err) = peer.sock.send_to(payload, local_target).await {
-                                        if !is_ignorable_udp_error(&err) {
+                                        if !is_ignorable_udp_error(&err) && emit_logs {
                                             eprintln!(
                                                 "[host] warning: local forward error for peer {peer_id}: {err}"
                                             );
@@ -840,6 +1298,7 @@ async fn run_active_session(
                                         relay_addr,
                                         session_start,
                                         now_ms,
+                                        emit_logs,
                                     )
                                     .await
                                     {
@@ -847,7 +1306,7 @@ async fn run_active_session(
                                             if let Err(err) =
                                                 peer.sock.send_to(payload, local_target).await
                                             {
-                                                if !is_ignorable_udp_error(&err) {
+                                                if !is_ignorable_udp_error(&err) && emit_logs {
                                                     eprintln!(
                                                         "[host] warning: initial local forward error for peer {peer_id}: {err}"
                                                     );
@@ -856,14 +1315,23 @@ async fn run_active_session(
                                             let local_addr = peer.local_addr;
                                             peers.insert(peer_id, peer);
                                             let active = peers.len();
-                                            println!(
-                                                "[host] jugador conectado (peer #{peer_id}, activos: {active}) [local {local_addr}]"
+                                            if emit_logs {
+                                                println!(
+                                                    "[host] jugador conectado (peer #{peer_id}, activos: {active}) [local {local_addr}]"
+                                                );
+                                            }
+                                            active_info.active_peers = active;
+                                            publish_status(
+                                                status_tx,
+                                                HostStatus::Active(active_info.clone()),
                                             );
                                         }
                                         Err(err) => {
-                                            eprintln!(
-                                                "[host] error: failed to bind local socket for peer {peer_id}: {err}"
-                                            );
+                                            if emit_logs {
+                                                eprintln!(
+                                                    "[host] error: failed to bind local socket for peer {peer_id}: {err}"
+                                                );
+                                            }
                                         }
                                     }
                                 }
@@ -883,10 +1351,17 @@ async fn run_active_session(
                             } if msg_tid == tunnel_id && msg_tok == token => {
                                 if let Some(handle) = peers.remove(&peer_id) {
                                     let active = peers.len();
-                                    println!(
-                                        "[host] jugador desconectado (peer #{peer_id}, activos: {active})"
-                                    );
+                                    if emit_logs {
+                                        println!(
+                                            "[host] jugador desconectado (peer #{peer_id}, activos: {active})"
+                                        );
+                                    }
                                     stop_peer_handle(handle).await;
+                                    active_info.active_peers = active;
+                                    publish_status(
+                                        status_tx,
+                                        HostStatus::Active(active_info.clone()),
+                                    );
                                 }
                             }
                             _ => {}
@@ -894,11 +1369,11 @@ async fn run_active_session(
                     }
                     Err(err) if is_ignorable_udp_error(&err) => continue,
                     Err(err) => {
-                        eprintln!("[host] fatal relay socket error: {err}");
-                        if let Some((stop_tx, handle)) = meta_task {
-                            let _ = stop_tx.send(true);
-                            let _ = handle.await;
+                        if emit_logs {
+                            eprintln!("[host] fatal relay socket error: {err}");
                         }
+                        let _ = meta_stop_tx.send(true);
+                        let _ = meta_handle.await;
                         close_all_peers(&mut peers).await;
                         return Err(err);
                     }
@@ -907,53 +1382,65 @@ async fn run_active_session(
         }
     };
 
-    if let Some((stop_tx, handle)) = meta_task {
-        let _ = stop_tx.send(true);
-        let _ = handle.await;
-    }
+    let _ = meta_stop_tx.send(true);
+    let _ = meta_handle.await;
     close_all_peers(&mut peers).await;
     Ok(outcome)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn spawn_public_meta_task(
+fn spawn_world_meta_task(
     relay_sock: Arc<UdpSocket>,
     relay_addr: SocketAddr,
     local_target: SocketAddr,
     tunnel_id: u32,
     token: u64,
     initial_raw_scsi: Option<Vec<u8>>,
+    mut public_rx: watch::Receiver<bool>,
+    world_update_tx: mpsc::UnboundedSender<ServerInfo>,
     refresh_interval: Duration,
     probe_timeout: Duration,
     fail_threshold: u32,
+    emit_logs: bool,
 ) -> (watch::Sender<bool>, JoinHandle<()>) {
     let (stop_tx, mut stop_rx) = watch::channel(false);
 
     let handle = tokio::spawn(async move {
         let mut send_buf = [0u8; MAX_TUNNEL_DATAGRAM_LEN];
+        let mut desired_public = *public_rx.borrow();
         let mut is_published = false;
         let mut consecutive_failures: u32 = 0;
 
-        // Publish immediately upon session start (using already-captured SCSI or a fresh probe).
-        let first_scsi = match initial_raw_scsi {
-            Some(raw) if raw.len() <= MAX_ROOM_META_SCSI_LEN && parse_scsi(&raw).is_ok() => {
-                Some(raw)
-            }
-            _ => probe_single_local_scsi(local_target, probe_timeout, &mut stop_rx).await,
-        };
+        // If started in public mode, publish immediately using initial SCSI or a fresh probe.
+        if desired_public {
+            let first_scsi = match initial_raw_scsi {
+                Some(raw) if raw.len() <= MAX_ROOM_META_SCSI_LEN && parse_scsi(&raw).is_ok() => {
+                    Some(raw)
+                }
+                _ => match probe_single_local_scsi(local_target, probe_timeout, &mut stop_rx).await
+                {
+                    Some((info, raw)) => {
+                        let _ = world_update_tx.send(info);
+                        Some(raw)
+                    }
+                    None => None,
+                },
+            };
 
-        if let Some(raw_scsi) = first_scsi {
-            send_room_meta(
-                &relay_sock,
-                relay_addr,
-                tunnel_id,
-                token,
-                true,
-                &raw_scsi,
-                &mut send_buf,
-            )
-            .await;
-            is_published = true;
+            if let Some(raw_scsi) = first_scsi {
+                send_room_meta(
+                    &relay_sock,
+                    relay_addr,
+                    tunnel_id,
+                    token,
+                    true,
+                    &raw_scsi,
+                    &mut send_buf,
+                    emit_logs,
+                )
+                .await;
+                is_published = true;
+            }
         }
 
         let mut tick = tokio::time::interval(refresh_interval);
@@ -972,32 +1459,92 @@ fn spawn_public_meta_task(
                         break;
                     }
                 }
-                _ = tick.tick() => {
-                    if *stop_rx.borrow() {
+                pub_changed = public_rx.changed() => {
+                    if pub_changed.is_err() {
                         break;
                     }
-
-                    if let Some(raw_scsi) =
-                        probe_single_local_scsi(local_target, probe_timeout, &mut stop_rx).await
-                    {
+                    let next_public = *public_rx.borrow();
+                    if next_public == desired_public {
+                        continue;
+                    }
+                    desired_public = next_public;
+                    if desired_public {
+                        if let Some((info, raw_scsi)) =
+                            probe_single_local_scsi(local_target, probe_timeout, &mut stop_rx).await
+                        {
+                            consecutive_failures = 0;
+                            let _ = world_update_tx.send(info);
+                            send_room_meta(
+                                &relay_sock,
+                                relay_addr,
+                                tunnel_id,
+                                token,
+                                true,
+                                &raw_scsi,
+                                &mut send_buf,
+                                emit_logs,
+                            )
+                            .await;
+                            is_published = true;
+                            if emit_logs {
+                                println!("[host] sala publicada en el directorio publico.");
+                            }
+                        }
+                    } else {
                         consecutive_failures = 0;
                         send_room_meta(
                             &relay_sock,
                             relay_addr,
                             tunnel_id,
                             token,
-                            true,
-                            &raw_scsi,
+                            false,
+                            &[],
                             &mut send_buf,
+                            emit_logs,
                         )
                         .await;
-                        if !is_published {
-                            is_published = true;
-                            println!("[host] sala publicada nuevamente en el directorio publico.");
+                        is_published = false;
+                        if emit_logs {
+                            println!("[host] sala retirada del directorio publico.");
+                        }
+                    }
+                }
+                _ = tick.tick() => {
+                    if *stop_rx.borrow() {
+                        break;
+                    }
+
+                    if let Some((info, raw_scsi)) =
+                        probe_single_local_scsi(local_target, probe_timeout, &mut stop_rx).await
+                    {
+                        consecutive_failures = 0;
+                        let _ = world_update_tx.send(info);
+
+                        if desired_public {
+                            send_room_meta(
+                                &relay_sock,
+                                relay_addr,
+                                tunnel_id,
+                                token,
+                                true,
+                                &raw_scsi,
+                                &mut send_buf,
+                                emit_logs,
+                            )
+                            .await;
+                            if !is_published {
+                                is_published = true;
+                                if emit_logs {
+                                    println!(
+                                        "[host] sala publicada nuevamente en el directorio publico."
+                                    );
+                                }
+                            }
                         }
                     } else if !*stop_rx.borrow() {
                         consecutive_failures = consecutive_failures.saturating_add(1);
-                        if consecutive_failures >= fail_threshold && is_published {
+                        if desired_public && consecutive_failures >= fail_threshold && is_published
+                        {
                             send_room_meta(
                                 &relay_sock,
                                 relay_addr,
@@ -1006,12 +1553,15 @@ fn spawn_public_meta_task(
                                 false,
                                 &[],
                                 &mut send_buf,
+                                emit_logs,
                             )
                             .await;
                             is_published = false;
-                            println!(
-                                "[host] aviso: mundo local sin respuesta tras {consecutive_failures} sondeos; sala retirada temporalmente del directorio publico."
-                            );
+                            if emit_logs {
+                                println!(
+                                    "[host] aviso: mundo local sin respuesta tras {consecutive_failures} sondeos; sala retirada temporalmente del directorio publico."
+                                );
+                            }
                         }
                     }
                 }
@@ -1026,14 +1576,17 @@ async fn probe_single_local_scsi(
     local_target: SocketAddr,
     timeout_window: Duration,
     stop_rx: &mut watch::Receiver<bool>,
-) -> Option<Vec<u8>> {
+) -> Option<(ServerInfo, Vec<u8>)> {
     let ports = [local_target.port()];
-    match probe_local_ports(&ports, timeout_window, stop_rx).await {
-        Ok(Some((_, _, raw_scsi))) if raw_scsi.len() <= MAX_ROOM_META_SCSI_LEN => Some(raw_scsi),
+    match probe_local_ports_with_stop(&ports, timeout_window, stop_rx).await {
+        Ok(Some((_, info, raw_scsi))) if raw_scsi.len() <= MAX_ROOM_META_SCSI_LEN => {
+            Some((info, raw_scsi))
+        }
         _ => None,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_room_meta(
     relay_sock: &UdpSocket,
     relay_addr: SocketAddr,
@@ -1042,6 +1595,7 @@ async fn send_room_meta(
     is_public: bool,
     raw_scsi: &[u8],
     send_buf: &mut [u8; MAX_TUNNEL_DATAGRAM_LEN],
+    emit_logs: bool,
 ) {
     let msg = TunnelMessage::RoomMeta {
         tunnel_id,
@@ -1051,7 +1605,7 @@ async fn send_room_meta(
     };
     if let Ok(n) = msg.encode(send_buf) {
         if let Err(err) = relay_sock.send_to(&send_buf[..n], relay_addr).await {
-            if !is_ignorable_udp_error(&err) {
+            if !is_ignorable_udp_error(&err) && emit_logs {
                 eprintln!("[host] warning: RoomMeta send failed: {err}");
             }
         }
@@ -1095,6 +1649,7 @@ async fn spawn_peer_socket(
     relay_addr: SocketAddr,
     session_start: Instant,
     initial_ms: u64,
+    emit_logs: bool,
 ) -> io::Result<PeerSocketHandle> {
     // Bind a distinct local loopback IP + ephemeral port per peer_id so Survivalcraft 2.5's
     // PeersByAddress and per-IP rate limits treat every remote player independently.
@@ -1137,7 +1692,7 @@ async fn spawn_peer_socket(
                             };
                             if let Ok(n) = msg.encode(&mut send_buf) {
                                 if let Err(err) = relay_sock.send_to(&send_buf[..n], relay_addr).await {
-                                    if !is_ignorable_udp_error(&err) {
+                                    if !is_ignorable_udp_error(&err) && emit_logs {
                                         eprintln!(
                                             "[host] warning: failed forwarding peer {peer_id} reply to relay: {err}"
                                         );
@@ -1147,9 +1702,11 @@ async fn spawn_peer_socket(
                         }
                         Err(err) if is_ignorable_udp_error(&err) => continue,
                         Err(err) => {
-                            eprintln!(
-                                "[host] warning: local socket error for peer {peer_id} ({local_addr}): {err}"
-                            );
+                            if emit_logs {
+                                eprintln!(
+                                    "[host] warning: local socket error for peer {peer_id} ({local_addr}): {err}"
+                                );
+                            }
                             break;
                         }
                     }
@@ -1331,6 +1888,8 @@ mod tests {
         assert!(!opts_default.config.no_wait);
         assert!(!opts_default.config.public_listing);
         assert!(opts_default.config.copy_to_clipboard);
+        assert!(opts_default.config.emit_console_logs);
+        assert_eq!(opts_default.config.max_register_attempts, None);
 
         // SC25_RELAY and SC25_PUBLIC env vars override defaults
         let opts_env = parse_args_with_envs(&[], Some("198.51.100.5:40199"), Some("1")).unwrap();

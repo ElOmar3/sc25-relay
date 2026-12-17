@@ -36,8 +36,18 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Run Clippy
-        run: cargo clippy --all-targets -- -D warnings
+      - name: Run Clippy (Linux core crates)
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo clippy --workspace --exclude sc25-host-gui --all-targets -- -D warnings
 
-      - name: Run test suite
-        run: cargo test --all-targets
+      - name: Run Clippy (Windows full workspace incl. GUI)
+        if: matrix.os == 'windows-latest'
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run test suite (Linux core crates)
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo test --workspace --exclude sc25-host-gui --all-targets
+
+      - name: Run test suite (Windows full workspace incl. GUI)
+        if: matrix.os == 'windows-latest'
+        run: cargo test --workspace --all-targets

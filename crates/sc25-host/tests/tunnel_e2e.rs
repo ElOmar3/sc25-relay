@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use sc25_host::{run_host, HostConfig, HostSessionInfo};
+use sc25_host::{
+    run_host, run_host_with_control, HostCommand, HostConfig, HostSessionInfo, HostStatus,
+};
 use sc25_proto::sc25::{
     build_scdq, encode_scsi, parse_scdq, parse_scsi, DiscoveryFlag, ServerInfo,
     FLAG_PASSWORD_REQUIRED, PROTOCOL_VERSION,
@@ -1194,4 +1196,193 @@ async fn public_room_unpublishes_after_three_failed_local_probes_without_droppin
     let _ = timeout(Duration::from_secs(3), host_handle).await.unwrap();
     let _ = relay_stop.send(true);
     let _ = timeout(Duration::from_secs(3), relay_handle).await.unwrap();
+}
+
+#[tokio::test]
+async fn live_set_public_toggles_private_public_private_without_restarting_tunnel() {
+    let mock = MockSc25Server::start().await;
+    let (port_start, port_end) = pick_free_port_range(2).await;
+
+    let advertised_ip = Ipv4Addr::new(198, 51, 100, 77);
+    let relay_cfg = RelayConfig {
+        port_start,
+        port_end,
+        room_timeout: Duration::from_secs(15),
+        peer_timeout: Duration::from_secs(15),
+        meta_timeout: Duration::from_secs(15),
+        public_advertised_ip: Some(advertised_ip),
+        ..RelayConfig::default()
+    };
+    let (addrs, relay_stop, relay_handle) = start_relay_with_http(relay_cfg).await;
+    let http_addr = addrs.http_addr.unwrap();
+
+    let mut host_cfg = HostConfig::new(addrs.control_addr.to_string());
+    host_cfg.local_port = Some(mock.addr.port());
+    host_cfg.public_listing = false;
+    host_cfg.copy_to_clipboard = false;
+    host_cfg.emit_console_logs = false;
+    host_cfg.detect_interval = Duration::from_millis(50);
+    host_cfg.detect_probe_window = Duration::from_millis(150);
+    host_cfg.meta_refresh_interval = Duration::from_secs(10);
+    host_cfg.meta_probe_timeout = Duration::from_millis(250);
+
+    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (status_tx, mut status_rx) = watch::channel(HostStatus::Scanning);
+    let (sess_tx, mut sess_rx) = watch::channel(None);
+
+    let host_handle = tokio::spawn(async move {
+        run_host_with_control(host_cfg, cmd_rx, status_tx, Some(sess_tx))
+            .await
+            .unwrap();
+    });
+
+    // Wait for Active status (private by default)
+    let active_initial = timeout(Duration::from_secs(5), async {
+        loop {
+            if let HostStatus::Active(info) = status_rx.borrow().clone() {
+                return info;
+            }
+            status_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    let initial_session = wait_for_session(&mut sess_rx).await;
+
+    assert!(!active_initial.is_public);
+    assert_eq!(active_initial.world_name, "TestWorld");
+    assert_eq!(active_initial.host_name, "MockHost");
+    assert_eq!(active_initial.players, 1);
+    assert_eq!(active_initial.max_players, 8);
+    assert!(active_initial.password_required);
+    assert_eq!(active_initial.game_version, "2.5.42.0");
+
+    let req = "GET /api/rooms HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    let expected_id = format!(r#""id":"0x{:08x}""#, initial_session.tunnel_id);
+    let expected_addr = format!(
+        r#""address":"{advertised_ip}:{}""#,
+        initial_session.public_port
+    );
+
+    // 1. Initially private -> absent from /api/rooms
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let (st, _, body) = http_request(http_addr, req).await;
+    assert_eq!(st, 200);
+    assert!(body.contains(r#""rooms":[]"#));
+
+    // Connect a client BEFORE toggling visibility to verify session & peer stickiness survive toggles
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut buf = [0u8; 1024];
+    client
+        .send_to(b"before_toggle", initial_session.public_addr)
+        .await
+        .unwrap();
+    let (n1, _) = timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let port_before = u16::from_be_bytes([buf[0], buf[1]]);
+    assert_eq!(&buf[2..n1], b"before_toggle");
+
+    // 2. Toggle live: private -> public
+    cmd_tx.send(HostCommand::SetPublic(true)).unwrap();
+
+    let active_public = timeout(Duration::from_secs(3), async {
+        loop {
+            if let HostStatus::Active(info) = status_rx.borrow().clone() {
+                if info.is_public && info.active_peers == 1 {
+                    return info;
+                }
+            }
+            status_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(active_public.public_address, active_initial.public_address);
+
+    // Must appear immediately in /api/rooms with exact same tunnel_id
+    let public_body = timeout(Duration::from_secs(3), async {
+        loop {
+            let (st, _, body) = http_request(http_addr, req).await;
+            assert_eq!(st, 200);
+            if body.contains(&expected_id) {
+                return body;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(public_body.contains(&expected_addr));
+    assert!(public_body.contains(r#""worldName":"TestWorld""#));
+
+    // Verify client traffic still uses exact same sticky local socket (no tunnel restart)
+    client
+        .send_to(b"while_public", initial_session.public_addr)
+        .await
+        .unwrap();
+    let (n2, _) = timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let port_public = u16::from_be_bytes([buf[0], buf[1]]);
+    assert_eq!(&buf[2..n2], b"while_public");
+    assert_eq!(port_before, port_public);
+
+    // 3. Toggle live: public -> private
+    cmd_tx.send(HostCommand::SetPublic(false)).unwrap();
+
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if let HostStatus::Active(info) = status_rx.borrow().clone() {
+                if !info.is_public {
+                    break;
+                }
+            }
+            status_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+
+    // Must vanish immediately from /api/rooms
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let (st, _, body) = http_request(http_addr, req).await;
+            assert_eq!(st, 200);
+            if body.contains(r#""rooms":[]"#) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Verify client STILL flows on exact same tunnel & sticky local socket
+    client
+        .send_to(b"after_private", initial_session.public_addr)
+        .await
+        .unwrap();
+    let (n3, _) = timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let port_after = u16::from_be_bytes([buf[0], buf[1]]);
+    assert_eq!(&buf[2..n3], b"after_private");
+    assert_eq!(port_before, port_after);
+
+    let current_session = sess_rx.borrow().clone().unwrap();
+    assert_eq!(current_session.tunnel_id, initial_session.tunnel_id);
+    assert!(!current_session.public_listing);
+
+    // 4. Clean Shutdown via HostCommand::Shutdown -> transitions to HostStatus::Stopped
+    cmd_tx.send(HostCommand::Shutdown).unwrap();
+    let _ = timeout(Duration::from_secs(3), host_handle).await.unwrap();
+    assert_eq!(*status_rx.borrow(), HostStatus::Stopped);
+
+    let _ = relay_stop.send(true);
+    let _ = timeout(Duration::from_secs(3), relay_handle).await.unwrap();
+    mock.stop().await;
 }
