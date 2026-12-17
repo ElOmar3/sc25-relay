@@ -9,17 +9,20 @@
 //! ------  ----  -------------------------------------------------------
 //! 0..2     2 B  magic      = "S2" (0x53, 0x32)
 //! 2        1 B  version    = 0x01
-//! 3        1 B  msg_type   = 1..=5
-//! 4..8     4 B  tunnel_id  = u32 BE (0 for initial Register)
-//! 8..16    8 B  token      = u64 BE (0 for initial Register; session auth token)
+//! 3        1 B  msg_type   = 1..=8
+//! 4..8     4 B  tunnel_id  = u32 BE (0 for Register / RegisterReject)
+//! 8..16    8 B  token      = u64 BE (0 for Register / RegisterReject; session auth token)
 //! ```
 //!
 //! Message bodies immediately follow byte 16:
-//! - `Register (1)`    : `[requested_port: u16 BE]` (total 18 B; `0` = relay chooses port)
-//! - `RegisterAck (2)` : `[public_port: u16 BE]` (total 18 B; `tunnel_id` & `token` in header)
-//! - `KeepAlive (3)`   : `[timestamp_ms: u64 BE]` (total 24 B)
-//! - `Data (4)`        : `[peer_id: u16 BE][raw UDP payload...]` (18 B framing + payload)
-//! - `PeerExpired (5)` : `[peer_id: u16 BE]` (total 18 B)
+//! - `Register (1)`       : `[requested_port: u16 BE]` (total 18 B; `0` = relay chooses port)
+//! - `RegisterAck (2)`    : `[public_port: u16 BE]` (total 18 B; `tunnel_id` & `token` in header)
+//! - `KeepAlive (3)`      : `[timestamp_ms: u64 BE]` (total 24 B)
+//! - `Data (4)`           : `[peer_id: u16 BE][raw UDP payload...]` (18 B framing + payload)
+//! - `PeerExpired (5)`    : `[peer_id: u16 BE]` (total 18 B)
+//! - `RegisterReject (6)` : `[reason: u8]` (total 17 B)
+//! - `KeepAliveAck (7)`   : `[timestamp_ms: u64 BE]` (total 24 B)
+//! - `Unregister (8)`     : empty body (total 16 B)
 //!
 //! # MTU Budget
 //!
@@ -44,8 +47,14 @@ pub const DATA_HEADER_LEN: usize = HEADER_LEN + 2;
 pub const REGISTER_LEN: usize = HEADER_LEN + 2;
 /// Exact wire length of `RegisterAck`.
 pub const REGISTER_ACK_LEN: usize = HEADER_LEN + 2;
+/// Exact wire length of `RegisterReject`.
+pub const REGISTER_REJECT_LEN: usize = HEADER_LEN + 1;
 /// Exact wire length of `KeepAlive`.
 pub const KEEP_ALIVE_LEN: usize = HEADER_LEN + 8;
+/// Exact wire length of `KeepAliveAck`.
+pub const KEEP_ALIVE_ACK_LEN: usize = HEADER_LEN + 8;
+/// Exact wire length of `Unregister`.
+pub const UNREGISTER_LEN: usize = HEADER_LEN;
 /// Exact wire length of `PeerExpired`.
 pub const PEER_EXPIRED_LEN: usize = HEADER_LEN + 2;
 
@@ -53,15 +62,46 @@ pub const PEER_EXPIRED_LEN: usize = HEADER_LEN + 2;
 /// `1280 - 40 (IPv6) - 8 (UDP) - 18 (Data header) = 1214 B`.
 pub const MTU_SAFE_PAYLOAD_LEN: usize = 1280 - 40 - 8 - DATA_HEADER_LEN;
 
-/// Hard upper bound on `Data` payload bytes accepted by the codec.
-pub const MAX_DATA_PAYLOAD_LEN: usize = 4096;
+/// Maximum raw Survivalcraft UDP datagram size accepted and forwarded by the tunnel.
+///
+/// Survivalcraft 2.5 `Comms` packets are `<= 1024 B`; `1400 B` provides safe headroom while
+/// blocking oversized/amplified datagrams and staying within standard 1500 B Ethernet MTU.
+pub const MAX_GAME_DATAGRAM_LEN: usize = 1400;
+
+/// Hard upper bound on `Data` payload bytes accepted by the codec (alias of [`MAX_GAME_DATAGRAM_LEN`]).
+pub const MAX_DATA_PAYLOAD_LEN: usize = MAX_GAME_DATAGRAM_LEN;
+
+/// Maximum encoded wire length of any valid tunnel UDP datagram (`18 + 1400 = 1418 B`).
+pub const MAX_TUNNEL_DATAGRAM_LEN: usize = DATA_HEADER_LEN + MAX_GAME_DATAGRAM_LEN;
+
+/// `RegisterReject` reason: no free public UDP ports are available in the configured range.
+pub const REJECT_REASON_POOL_EXHAUSTED: u8 = 1;
+/// `RegisterReject` reason: source IP has reached its active room limit.
+pub const REJECT_REASON_IP_LIMIT_REACHED: u8 = 2;
+/// `RegisterReject` reason: registration request was invalid or rejected by policy.
+pub const REJECT_REASON_INVALID_REQUEST: u8 = 3;
+/// `RegisterReject` reason: internal server error while allocating the room.
+pub const REJECT_REASON_INTERNAL_ERROR: u8 = 4;
+
+/// Returns a short human-readable description for a [`TunnelMessage::RegisterReject`] reason code.
+#[inline]
+pub const fn reject_reason_str(reason: u8) -> &'static str {
+    match reason {
+        REJECT_REASON_POOL_EXHAUSTED => "no free public ports available",
+        REJECT_REASON_IP_LIMIT_REACHED => "maximum active rooms per IP reached",
+        REJECT_REASON_INVALID_REQUEST => "invalid registration request",
+        REJECT_REASON_INTERNAL_ERROR => "internal relay error",
+        _ => "unknown rejection reason",
+    }
+}
 
 // Compile-time guarantee that a full 1024 B Survivalcraft Comms packet fits cleanly under the
-// IPv6 minimum MTU ceiling with zero fragmentation.
+// IPv6 minimum MTU ceiling with zero fragmentation, and that game datagram bounds are consistent.
 const _: () = {
     assert!(HEADER_LEN <= 16);
     assert!(COMMS_MAX_PACKET_SIZE <= MTU_SAFE_PAYLOAD_LEN);
-    assert!(MTU_SAFE_PAYLOAD_LEN <= MAX_DATA_PAYLOAD_LEN);
+    assert!(MTU_SAFE_PAYLOAD_LEN <= MAX_GAME_DATAGRAM_LEN);
+    assert!(MAX_GAME_DATAGRAM_LEN <= MAX_DATA_PAYLOAD_LEN);
 };
 
 /// Tunnel message type discriminator byte (header offset 3).
@@ -73,6 +113,9 @@ pub enum MsgType {
     KeepAlive = 3,
     Data = 4,
     PeerExpired = 5,
+    RegisterReject = 6,
+    KeepAliveAck = 7,
+    Unregister = 8,
 }
 
 impl TryFrom<u8> for MsgType {
@@ -85,6 +128,9 @@ impl TryFrom<u8> for MsgType {
             3 => Ok(Self::KeepAlive),
             4 => Ok(Self::Data),
             5 => Ok(Self::PeerExpired),
+            6 => Ok(Self::RegisterReject),
+            7 => Ok(Self::KeepAliveAck),
+            8 => Ok(Self::Unregister),
             other => Err(TunnelError::UnknownMessageType(other)),
         }
     }
@@ -106,12 +152,22 @@ pub enum TunnelMessage<'a> {
         token: u64,
         public_port: u16,
     },
-    /// Bidirectional heartbeat preserving NAT bindings and measuring tunnel RTT.
+    /// Sent by the relay when a `Register` request cannot be satisfied (e.g. pool full or IP limit).
+    RegisterReject { reason: u8 },
+    /// Heartbeat sent by the host agent to preserve NAT bindings and keep the room alive.
     KeepAlive {
         tunnel_id: u32,
         token: u64,
         timestamp_ms: u64,
     },
+    /// Heartbeat acknowledgement sent by the relay so the host can detect restarts and measure RTT.
+    KeepAliveAck {
+        tunnel_id: u32,
+        token: u64,
+        timestamp_ms: u64,
+    },
+    /// Sent by the host agent on clean shutdown to release its public port immediately.
+    Unregister { tunnel_id: u32, token: u64 },
     /// Encapsulated raw Survivalcraft UDP datagram tagged with a relay-assigned `peer_id`.
     Data {
         tunnel_id: u32,
@@ -134,7 +190,10 @@ impl<'a> TunnelMessage<'a> {
         match self {
             Self::Register { .. } => REGISTER_LEN,
             Self::RegisterAck { .. } => REGISTER_ACK_LEN,
+            Self::RegisterReject { .. } => REGISTER_REJECT_LEN,
             Self::KeepAlive { .. } => KEEP_ALIVE_LEN,
+            Self::KeepAliveAck { .. } => KEEP_ALIVE_ACK_LEN,
+            Self::Unregister { .. } => UNREGISTER_LEN,
             Self::Data { payload, .. } => DATA_HEADER_LEN + payload.len(),
             Self::PeerExpired { .. } => PEER_EXPIRED_LEN,
         }
@@ -146,7 +205,10 @@ impl<'a> TunnelMessage<'a> {
         match self {
             Self::Register { .. } => MsgType::Register,
             Self::RegisterAck { .. } => MsgType::RegisterAck,
+            Self::RegisterReject { .. } => MsgType::RegisterReject,
             Self::KeepAlive { .. } => MsgType::KeepAlive,
+            Self::KeepAliveAck { .. } => MsgType::KeepAliveAck,
+            Self::Unregister { .. } => MsgType::Unregister,
             Self::Data { .. } => MsgType::Data,
             Self::PeerExpired { .. } => MsgType::PeerExpired,
         }
@@ -202,13 +264,17 @@ pub fn encode(msg: &TunnelMessage<'_>, buf: &mut [u8]) -> Result<usize, TunnelEr
     }
 
     let (tunnel_id, token) = match *msg {
-        TunnelMessage::Register { .. } => (0, 0),
+        TunnelMessage::Register { .. } | TunnelMessage::RegisterReject { .. } => (0, 0),
         TunnelMessage::RegisterAck {
             tunnel_id, token, ..
         }
         | TunnelMessage::KeepAlive {
             tunnel_id, token, ..
         }
+        | TunnelMessage::KeepAliveAck {
+            tunnel_id, token, ..
+        }
+        | TunnelMessage::Unregister { tunnel_id, token }
         | TunnelMessage::Data {
             tunnel_id, token, ..
         }
@@ -230,9 +296,14 @@ pub fn encode(msg: &TunnelMessage<'_>, buf: &mut [u8]) -> Result<usize, TunnelEr
         TunnelMessage::RegisterAck { public_port, .. } => {
             buf[16..18].copy_from_slice(&public_port.to_be_bytes());
         }
-        TunnelMessage::KeepAlive { timestamp_ms, .. } => {
+        TunnelMessage::RegisterReject { reason } => {
+            buf[16] = reason;
+        }
+        TunnelMessage::KeepAlive { timestamp_ms, .. }
+        | TunnelMessage::KeepAliveAck { timestamp_ms, .. } => {
             buf[16..24].copy_from_slice(&timestamp_ms.to_be_bytes());
         }
+        TunnelMessage::Unregister { .. } => {}
         TunnelMessage::Data {
             peer_id, payload, ..
         } => {
@@ -287,6 +358,10 @@ pub fn decode(buf: &[u8]) -> Result<TunnelMessage<'_>, TunnelError> {
                 public_port,
             })
         }
+        MsgType::RegisterReject => {
+            check_exact_len(buf.len(), REGISTER_REJECT_LEN)?;
+            Ok(TunnelMessage::RegisterReject { reason: buf[16] })
+        }
         MsgType::KeepAlive => {
             check_exact_len(buf.len(), KEEP_ALIVE_LEN)?;
             let timestamp_ms = u64::from_be_bytes([
@@ -297,6 +372,21 @@ pub fn decode(buf: &[u8]) -> Result<TunnelMessage<'_>, TunnelError> {
                 token,
                 timestamp_ms,
             })
+        }
+        MsgType::KeepAliveAck => {
+            check_exact_len(buf.len(), KEEP_ALIVE_ACK_LEN)?;
+            let timestamp_ms = u64::from_be_bytes([
+                buf[16], buf[17], buf[18], buf[19], buf[20], buf[21], buf[22], buf[23],
+            ]);
+            Ok(TunnelMessage::KeepAliveAck {
+                tunnel_id,
+                token,
+                timestamp_ms,
+            })
+        }
+        MsgType::Unregister => {
+            check_exact_len(buf.len(), UNREGISTER_LEN)?;
+            Ok(TunnelMessage::Unregister { tunnel_id, token })
         }
         MsgType::Data => {
             if buf.len() < DATA_HEADER_LEN {
@@ -363,10 +453,25 @@ mod tests {
                 token: 0xCAFE_BABE_DEAD_BEEF,
                 public_port: 45123,
             },
+            TunnelMessage::RegisterReject {
+                reason: REJECT_REASON_POOL_EXHAUSTED,
+            },
+            TunnelMessage::RegisterReject {
+                reason: REJECT_REASON_IP_LIMIT_REACHED,
+            },
             TunnelMessage::KeepAlive {
                 tunnel_id: 42,
                 token: 9_999_999_999,
                 timestamp_ms: 1_765_928_708_123,
+            },
+            TunnelMessage::KeepAliveAck {
+                tunnel_id: 42,
+                token: 9_999_999_999,
+                timestamp_ms: 1_765_928_708_123,
+            },
+            TunnelMessage::Unregister {
+                tunnel_id: 0xABCD_1234,
+                token: 0x0123_4567_89AB_CDEF,
             },
             TunnelMessage::Data {
                 tunnel_id: 7,
@@ -394,6 +499,85 @@ mod tests {
             let decoded = decode(&stack_buf[..written]).unwrap();
             assert_eq!(decoded, msg);
         }
+    }
+
+    #[test]
+    fn max_game_datagram_boundary_accepted_and_over_limit_rejected() {
+        let exact_max = vec![0x5A_u8; MAX_GAME_DATAGRAM_LEN];
+        let mut wire = [0u8; MAX_TUNNEL_DATAGRAM_LEN];
+        let msg = TunnelMessage::Data {
+            tunnel_id: 11,
+            token: 22,
+            peer_id: 33,
+            payload: &exact_max,
+        };
+        let written = encode(&msg, &mut wire).unwrap();
+        assert_eq!(written, MAX_TUNNEL_DATAGRAM_LEN);
+        assert_eq!(decode(&wire[..written]).unwrap(), msg);
+
+        let too_large = vec![0x5A_u8; MAX_GAME_DATAGRAM_LEN + 1];
+        let mut big_buf = vec![0u8; DATA_HEADER_LEN + too_large.len()];
+        assert_eq!(
+            encode(
+                &TunnelMessage::Data {
+                    tunnel_id: 11,
+                    token: 22,
+                    peer_id: 33,
+                    payload: &too_large,
+                },
+                &mut big_buf
+            ),
+            Err(TunnelError::PayloadTooLarge {
+                actual: MAX_GAME_DATAGRAM_LEN + 1,
+                max: MAX_GAME_DATAGRAM_LEN,
+            })
+        );
+    }
+
+    #[test]
+    fn control_messages_reject_truncation_and_trailing_bytes() {
+        let control_msgs = [
+            TunnelMessage::RegisterReject {
+                reason: REJECT_REASON_POOL_EXHAUSTED,
+            },
+            TunnelMessage::KeepAliveAck {
+                tunnel_id: 1,
+                token: 2,
+                timestamp_ms: 999,
+            },
+            TunnelMessage::Unregister {
+                tunnel_id: 1,
+                token: 2,
+            },
+        ];
+
+        let mut buf = [0u8; 64];
+        for msg in control_msgs {
+            let len = encode(&msg, &mut buf).unwrap();
+            for cut in 0..len {
+                assert!(matches!(
+                    decode(&buf[..cut]),
+                    Err(TunnelError::Truncated { .. })
+                ));
+            }
+            buf[len] = 0xAA;
+            assert_eq!(
+                decode(&buf[..=len]),
+                Err(TunnelError::TrailingBytes {
+                    expected: len,
+                    actual: len + 1,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn reject_reason_descriptions_cover_known_and_unknown() {
+        assert!(!reject_reason_str(REJECT_REASON_POOL_EXHAUSTED).is_empty());
+        assert!(!reject_reason_str(REJECT_REASON_IP_LIMIT_REACHED).is_empty());
+        assert!(!reject_reason_str(REJECT_REASON_INVALID_REQUEST).is_empty());
+        assert!(!reject_reason_str(REJECT_REASON_INTERNAL_ERROR).is_empty());
+        assert_eq!(reject_reason_str(255), "unknown rejection reason");
     }
 
     #[test]
@@ -439,6 +623,15 @@ mod tests {
         assert_eq!(n2, PEER_EXPIRED_LEN);
         assert_eq!(reusable.capacity(), initial_cap);
         assert_eq!(decode(&reusable).unwrap(), msg2);
+
+        let msg3 = TunnelMessage::Unregister {
+            tunnel_id: 1,
+            token: 2,
+        };
+        let n3 = msg3.encode_to_vec(&mut reusable).unwrap();
+        assert_eq!(n3, UNREGISTER_LEN);
+        assert_eq!(reusable.capacity(), initial_cap);
+        assert_eq!(decode(&reusable).unwrap(), msg3);
     }
 
     #[test]

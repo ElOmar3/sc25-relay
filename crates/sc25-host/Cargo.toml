@@ -1,0 +1,16 @@
+[package]
+name = "sc25-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lightweight host agent bridging a local Survivalcraft 2.5 world through sc25-relay"
+
+[dependencies]
+sc25-proto = { path = "../sc25-proto" }
+tokio.workspace = true
+
+[dev-dependencies]
+sc25-relay = { path = "../sc25-relay" }
+
+[lints]
+workspace = true
