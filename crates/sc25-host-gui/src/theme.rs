@@ -228,6 +228,58 @@ pub fn paint_copper_button(ui: &mut Ui, label: &str, confirmed: bool) -> Respons
     resp
 }
 
+/// Paints a compact copper action button (e.g. "Aplicar" / "Apply").
+pub fn paint_compact_copper_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
+    let font = FontId::proportional(12.5);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, BG_CARBON);
+    let desired = Vec2::new((galley.size().x + 24.0).max(74.0), 30.0);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(desired, sense);
+    let resp = if enabled {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
+    };
+
+    let bg = if !enabled {
+        SURFACE_SUBTLE
+    } else if resp.is_pointer_button_down_on() {
+        COPPER_PRESSED
+    } else if resp.hovered() {
+        COPPER_HOVER
+    } else {
+        COPPER
+    };
+    let fg = if enabled { BG_CARBON } else { TEXT_SECONDARY };
+
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(8), bg);
+    if !enabled {
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(8),
+            Stroke::new(1.0, BORDER_CRISP),
+            StrokeKind::Inside,
+        );
+    }
+    painter.galley(
+        Pos2::new(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        fg,
+    );
+
+    resp
+}
+
 /// Paints a crisp secondary button with Carbon fill and 1px border.
 pub fn paint_secondary_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
     let font = FontId::proportional(13.0);

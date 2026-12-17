@@ -31,6 +31,7 @@ pub struct PublicRoomEntry {
     pub tunnel_id: u32,
     pub public_port: u16,
     pub summary: PublicRoomSummary,
+    pub public_password: Option<String>,
     pub room_created_at: Instant,
     pub meta_updated_at: Instant,
     pub meta_updated_unix_secs: u64,
@@ -368,9 +369,16 @@ pub(crate) fn render_rooms_json(
         push_json_string(&mut out, &entry.summary.host_name);
         let _ = write!(
             &mut out,
-            r#","players":{},"maxPlayers":{},"passwordRequired":{},"gameVersion":"#,
+            r#","players":{},"maxPlayers":{},"passwordRequired":{},"publicPassword":"#,
             entry.summary.players, entry.summary.max_players, entry.summary.password_required
         );
+        match entry.public_password.as_deref() {
+            Some(pw) if entry.summary.password_required && !pw.is_empty() => {
+                push_json_string(&mut out, pw);
+            }
+            _ => out.push_str("null"),
+        }
+        out.push_str(r#","gameVersion":"#);
         push_json_string(&mut out, &entry.summary.game_version);
         let _ = write!(
             &mut out,
@@ -479,7 +487,7 @@ mod tests {
     #[test]
     fn json_rendering_escapes_special_chars_and_matches_contract() {
         let now = Instant::now();
-        let entry = PublicRoomEntry {
+        let entry_with_pw = PublicRoomEntry {
             tunnel_id: 0x00ab_cdef,
             public_port: 41000,
             summary: PublicRoomSummary {
@@ -491,20 +499,39 @@ mod tests {
                 game_version: "2.5.42.0".to_owned(),
                 game_mode: 0,
             },
+            public_password: Some("12\"34\\".to_owned()),
+            room_created_at: now,
+            meta_updated_at: now,
+            meta_updated_unix_secs: 1_797_472_800,
+        };
+        let entry_without_pw = PublicRoomEntry {
+            tunnel_id: 0x0000_0002,
+            public_port: 41001,
+            summary: PublicRoomSummary {
+                world_name: "Abierto".to_owned(),
+                host_name: "Libre".to_owned(),
+                players: 1,
+                max_players: 8,
+                password_required: false,
+                game_version: "2.5.42.0".to_owned(),
+                game_mode: 2,
+            },
+            // Even if accidentally populated when password_required == false, renderer must emit null.
+            public_password: Some("should-never-appear".to_owned()),
             room_created_at: now,
             meta_updated_at: now,
             meta_updated_unix_secs: 1_797_472_800,
         };
 
         let json = render_rooms_json(
-            &[entry],
+            &[entry_with_pw, entry_without_pw],
             IpAddr::V4(Ipv4Addr::new(160, 34, 220, 57)),
             now,
             1_797_472_800,
         );
         assert_eq!(
             json,
-            r#"{"mode":"live","rooms":[{"id":"0x00abcdef","address":"160.34.220.57:41000","worldName":"Mundo \"Alpha\" \\ 1","hostName":"Omar\nHost","players":2,"maxPlayers":8,"passwordRequired":true,"gameVersion":"2.5.42.0","gameMode":0,"uptimeSeconds":0,"updatedAt":"2026-12-17T02:00:00Z"}],"updatedAt":"2026-12-17T02:00:00Z"}"#
+            r#"{"mode":"live","rooms":[{"id":"0x00abcdef","address":"160.34.220.57:41000","worldName":"Mundo \"Alpha\" \\ 1","hostName":"Omar\nHost","players":2,"maxPlayers":8,"passwordRequired":true,"publicPassword":"12\"34\\","gameVersion":"2.5.42.0","gameMode":0,"uptimeSeconds":0,"updatedAt":"2026-12-17T02:00:00Z"},{"id":"0x00000002","address":"160.34.220.57:41001","worldName":"Abierto","hostName":"Libre","players":1,"maxPlayers":8,"passwordRequired":false,"publicPassword":null,"gameVersion":"2.5.42.0","gameMode":2,"uptimeSeconds":0,"updatedAt":"2026-12-17T02:00:00Z"}],"updatedAt":"2026-12-17T02:00:00Z"}"#
         );
     }
 }

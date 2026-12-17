@@ -107,6 +107,8 @@ pub enum TunnelError {
     PayloadTooLarge { actual: usize, max: usize },
     /// Control message boolean/flag byte had an invalid value.
     InvalidFlag(u8),
+    /// A UTF-8 string field inside a tunnel control message was not valid UTF-8.
+    InvalidUtf8,
     /// Caller-supplied output buffer is too small to encode the message.
     BufferTooSmall { required: usize, available: usize },
 }
@@ -137,6 +139,9 @@ impl fmt::Display for TunnelError {
             }
             Self::InvalidFlag(flag) => {
                 write!(f, "invalid tunnel control flag byte: 0x{flag:02X} (expected 0 or 1)")
+            }
+            Self::InvalidUtf8 => {
+                write!(f, "invalid UTF-8 sequence in tunnel control message")
             }
             Self::BufferTooSmall {
                 required,

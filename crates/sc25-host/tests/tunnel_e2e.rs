@@ -2,12 +2,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use sc25_host::{
     run_host, run_host_with_control, HostCommand, HostConfig, HostSessionInfo, HostStatus,
+    ScanReason,
 };
 use sc25_proto::sc25::{
     build_scdq, encode_scsi, parse_scdq, parse_scsi, DiscoveryFlag, ServerInfo,
@@ -55,6 +56,8 @@ struct MockSc25Server {
     received_game_packets: Arc<Mutex<HashMap<SocketAddr, Vec<Vec<u8>>>>>,
     /// Records every sender `SocketAddr` that sent an `SCDQ` query.
     scdq_senders: Arc<Mutex<Vec<SocketAddr>>>,
+    /// Controls whether the mock replies to incoming datagrams (simulates world open/closed).
+    responding: Arc<AtomicBool>,
     shutdown_tx: watch::Sender<bool>,
     join_handle: tokio::task::JoinHandle<()>,
 }
@@ -67,9 +70,11 @@ impl MockSc25Server {
         let received_game_packets: Arc<Mutex<HashMap<SocketAddr, Vec<Vec<u8>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let scdq_senders: Arc<Mutex<Vec<SocketAddr>>> = Arc::new(Mutex::new(Vec::new()));
+        let responding = Arc::new(AtomicBool::new(true));
 
         let packets_clone = Arc::clone(&received_game_packets);
         let scdq_clone = Arc::clone(&scdq_senders);
+        let responding_clone = Arc::clone(&responding);
 
         let join_handle = tokio::spawn(async move {
             let mut buf = [0u8; 2048];
@@ -87,6 +92,9 @@ impl MockSc25Server {
                         let Ok((len, peer)) = recv else {
                             continue;
                         };
+                        if !responding_clone.load(Ordering::SeqCst) {
+                            continue;
+                        }
                         let data = &buf[..len];
                         if let Ok(req) = parse_scdq(data) {
                             scdq_clone.lock().await.push(peer);
@@ -129,9 +137,14 @@ impl MockSc25Server {
             addr,
             received_game_packets,
             scdq_senders,
+            responding,
             shutdown_tx,
             join_handle,
         }
+    }
+
+    fn set_responding(&self, enabled: bool) {
+        self.responding.store(enabled, Ordering::SeqCst);
     }
 
     async fn stop(self) {
@@ -1138,6 +1151,7 @@ async fn public_room_unpublishes_after_three_failed_local_probes_without_droppin
 
     let mut host_cfg = HostConfig::new(addrs.control_addr.to_string());
     host_cfg.local_port = Some(mock_port);
+    host_cfg.no_wait = true;
     host_cfg.public_listing = true;
     host_cfg.copy_to_clipboard = false;
     host_cfg.detect_interval = Duration::from_millis(50);
@@ -1227,7 +1241,9 @@ async fn live_set_public_toggles_private_public_private_without_restarting_tunne
     host_cfg.meta_probe_timeout = Duration::from_millis(250);
 
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (status_tx, mut status_rx) = watch::channel(HostStatus::Scanning);
+    let (status_tx, mut status_rx) = watch::channel(HostStatus::Scanning {
+        reason: ScanReason::Initial,
+    });
     let (sess_tx, mut sess_rx) = watch::channel(None);
 
     let host_handle = tokio::spawn(async move {
@@ -1378,6 +1394,354 @@ async fn live_set_public_toggles_private_public_private_without_restarting_tunne
     assert!(!current_session.public_listing);
 
     // 4. Clean Shutdown via HostCommand::Shutdown -> transitions to HostStatus::Stopped
+    cmd_tx.send(HostCommand::Shutdown).unwrap();
+    let _ = timeout(Duration::from_secs(3), host_handle).await.unwrap();
+    assert_eq!(*status_rx.borrow(), HostStatus::Stopped);
+
+    let _ = relay_stop.send(true);
+    let _ = timeout(Duration::from_secs(3), relay_handle).await.unwrap();
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn live_set_public_password_syncs_updates_and_clears_in_api_rooms() {
+    let mock = MockSc25Server::start().await;
+    let (port_start, port_end) = pick_free_port_range(2).await;
+
+    let advertised_ip = Ipv4Addr::new(198, 51, 100, 88);
+    let relay_cfg = RelayConfig {
+        port_start,
+        port_end,
+        room_timeout: Duration::from_secs(15),
+        peer_timeout: Duration::from_secs(15),
+        meta_timeout: Duration::from_secs(15),
+        public_advertised_ip: Some(advertised_ip),
+        ..RelayConfig::default()
+    };
+    let (addrs, relay_stop, relay_handle) = start_relay_with_http(relay_cfg).await;
+    let http_addr = addrs.http_addr.unwrap();
+
+    let mut host_cfg = HostConfig::new(addrs.control_addr.to_string());
+    host_cfg.local_port = Some(mock.addr.port());
+    host_cfg.public_listing = true;
+    host_cfg.copy_to_clipboard = false;
+    host_cfg.emit_console_logs = false;
+    host_cfg.detect_interval = Duration::from_millis(40);
+    host_cfg.detect_probe_window = Duration::from_millis(120);
+    host_cfg.world_probe_interval = Duration::from_secs(10);
+    host_cfg.meta_refresh_interval = Duration::from_secs(10);
+    host_cfg.meta_probe_timeout = Duration::from_millis(200);
+
+    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (status_tx, status_rx) = watch::channel(HostStatus::Scanning {
+        reason: ScanReason::Initial,
+    });
+    let (sess_tx, mut sess_rx) = watch::channel(None);
+
+    let host_handle = tokio::spawn(async move {
+        run_host_with_control(host_cfg, cmd_rx, status_tx, Some(sess_tx))
+            .await
+            .unwrap();
+    });
+
+    let initial_session = wait_for_session(&mut sess_rx).await;
+    let req = "GET /api/rooms HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+
+    // 1. Initially public with password_required=true and publicPassword=null
+    let initial_body = timeout(Duration::from_secs(3), async {
+        loop {
+            let (st, _, body) = http_request(http_addr, req).await;
+            assert_eq!(st, 200);
+            if body.contains(r#""worldName":"TestWorld""#) {
+                return body;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(initial_body.contains(r#""passwordRequired":true"#));
+    assert!(initial_body.contains(r#""publicPassword":null"#));
+
+    // Establish a client socket before password mutations to verify zero tunnel restarts
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut buf = [0u8; 1024];
+    client
+        .send_to(b"pw_test_1", initial_session.public_addr)
+        .await
+        .unwrap();
+    let (n1, _) = timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let port_before = u16::from_be_bytes([buf[0], buf[1]]);
+    assert_eq!(&buf[2..n1], b"pw_test_1");
+
+    // 2. Set public password to "1234" -> reflected immediately in /api/rooms
+    cmd_tx
+        .send(HostCommand::SetPublicPassword(Some("1234".to_owned())))
+        .unwrap();
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let (st, _, body) = http_request(http_addr, req).await;
+            assert_eq!(st, 200);
+            if body.contains(r#""publicPassword":"1234""#) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // 3. Update live to another password with quotes -> JSON escaped properly, same sticky socket
+    cmd_tx
+        .send(HostCommand::SetPublicPassword(Some(
+            "clave\"2026".to_owned(),
+        )))
+        .unwrap();
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let (st, _, body) = http_request(http_addr, req).await;
+            assert_eq!(st, 200);
+            if body.contains(r#""publicPassword":"clave\"2026""#) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    client
+        .send_to(b"pw_test_2", initial_session.public_addr)
+        .await
+        .unwrap();
+    let (n2, _) = timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let port_after = u16::from_be_bytes([buf[0], buf[1]]);
+    assert_eq!(&buf[2..n2], b"pw_test_2");
+    assert_eq!(port_before, port_after);
+
+    // 4. Clear password via SetPublicPassword(None) -> becomes null in /api/rooms
+    cmd_tx.send(HostCommand::SetPublicPassword(None)).unwrap();
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let (st, _, body) = http_request(http_addr, req).await;
+            assert_eq!(st, 200);
+            if body.contains(r#""publicPassword":null"#) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // 5. Re-set password, then turn SetPublic(false) -> room vanishes and password is cleared
+    cmd_tx
+        .send(HostCommand::SetPublicPassword(Some("temp99".to_owned())))
+        .unwrap();
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let (st, _, body) = http_request(http_addr, req).await;
+            assert_eq!(st, 200);
+            if body.contains(r#""publicPassword":"temp99""#) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    cmd_tx.send(HostCommand::SetPublic(false)).unwrap();
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let (st, _, body) = http_request(http_addr, req).await;
+            assert_eq!(st, 200);
+            if body.contains(r#""rooms":[]"#) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Turning public back on must NOT re-expose the old password
+    cmd_tx.send(HostCommand::SetPublic(true)).unwrap();
+    let rep_body = timeout(Duration::from_secs(3), async {
+        loop {
+            let (st, _, body) = http_request(http_addr, req).await;
+            assert_eq!(st, 200);
+            if body.contains(r#""worldName":"TestWorld""#) {
+                return body;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(rep_body.contains(r#""publicPassword":null"#));
+
+    cmd_tx.send(HostCommand::Shutdown).unwrap();
+    let _ = timeout(Duration::from_secs(3), host_handle).await.unwrap();
+    assert_eq!(*status_rx.borrow(), HostStatus::Stopped);
+
+    let _ = relay_stop.send(true);
+    let _ = timeout(Duration::from_secs(3), relay_handle).await.unwrap();
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn world_close_unregisters_room_and_reconnects_automatically() {
+    let mock = MockSc25Server::start().await;
+    let (port_start, port_end) = pick_free_port_range(2).await;
+
+    let advertised_ip = Ipv4Addr::new(198, 51, 100, 99);
+    let relay_cfg = RelayConfig {
+        port_start,
+        port_end,
+        room_timeout: Duration::from_secs(15),
+        peer_timeout: Duration::from_secs(15),
+        meta_timeout: Duration::from_secs(15),
+        public_advertised_ip: Some(advertised_ip),
+        ..RelayConfig::default()
+    };
+    let (addrs, relay_stop, relay_handle) = start_relay_with_http(relay_cfg).await;
+    let http_addr = addrs.http_addr.unwrap();
+
+    let mut host_cfg = HostConfig::new(addrs.control_addr.to_string());
+    host_cfg.local_port = Some(mock.addr.port());
+    host_cfg.no_wait = false;
+    host_cfg.public_listing = true;
+    host_cfg.public_password = Some("7777".to_owned());
+    host_cfg.copy_to_clipboard = false;
+    host_cfg.emit_console_logs = false;
+    host_cfg.detect_interval = Duration::from_millis(40);
+    host_cfg.detect_probe_window = Duration::from_millis(120);
+    host_cfg.world_probe_interval = Duration::from_millis(60);
+    host_cfg.world_close_fail_threshold = 3;
+    host_cfg.meta_refresh_interval = Duration::from_secs(5);
+    host_cfg.meta_probe_timeout = Duration::from_millis(50);
+
+    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (status_tx, mut status_rx) = watch::channel(HostStatus::Scanning {
+        reason: ScanReason::Initial,
+    });
+    let (sess_tx, mut sess_rx) = watch::channel(None);
+
+    let host_handle = tokio::spawn(async move {
+        run_host_with_control(host_cfg, cmd_rx, status_tx, Some(sess_tx))
+            .await
+            .unwrap();
+    });
+
+    let first_session = wait_for_session(&mut sess_rx).await;
+    let req = "GET /api/rooms HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+
+    // 1. Confirm room is initially live in /api/rooms with shared password "7777"
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let (st, _, body) = http_request(http_addr, req).await;
+            assert_eq!(st, 200);
+            if body.contains(r#""publicPassword":"7777""#) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // 2. Simulate player closing their world in Survivalcraft 2.5
+    mock.set_responding(false);
+
+    // After 3 failed local probes, host must Unregister (clearing /api/rooms) and enter Scanning(WorldClosed)
+    timeout(Duration::from_secs(4), async {
+        loop {
+            if *status_rx.borrow()
+                == (HostStatus::Scanning {
+                    reason: ScanReason::WorldClosed,
+                })
+            {
+                break;
+            }
+            status_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+
+    assert!(sess_rx.borrow().is_none());
+
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let (st, _, body) = http_request(http_addr, req).await;
+            assert_eq!(st, 200);
+            if body.contains(r#""rooms":[]"#) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // 3. Player opens a new world -> host reconnects automatically without restarting engine!
+    mock.set_responding(true);
+
+    let reconnected_info = timeout(Duration::from_secs(4), async {
+        loop {
+            if let HostStatus::Active(info) = status_rx.borrow().clone() {
+                return info;
+            }
+            status_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+
+    let second_session = wait_for_session(&mut sess_rx).await;
+    assert_ne!(second_session.tunnel_id, first_session.tunnel_id);
+    assert!(reconnected_info.is_public);
+    // Security safeguard: old public password must have been cleared on world close
+    assert_eq!(reconnected_info.public_password, None);
+
+    let reconnected_body = timeout(Duration::from_secs(3), async {
+        loop {
+            let (st, _, body) = http_request(http_addr, req).await;
+            assert_eq!(st, 200);
+            if body.contains(r#""worldName":"TestWorld""#) {
+                return body;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(reconnected_body.contains(r#""publicPassword":null"#));
+
+    // Verify end-to-end SCDQ -> SCSI works over the automatically reconnected tunnel
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let scdq = build_scdq(DiscoveryFlag::Directed, 55.25).unwrap();
+    client
+        .send_to(&scdq, second_session.public_addr)
+        .await
+        .unwrap();
+    let mut buf = [0u8; 1024];
+    let (n, src) = timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(src, second_session.public_addr);
+    let parsed = parse_scsi(&buf[..n]).unwrap();
+    assert_eq!(parsed.instance_name, "TestWorld");
+    assert_eq!(parsed.echo_time, 55.25);
+
     cmd_tx.send(HostCommand::Shutdown).unwrap();
     let _ = timeout(Duration::from_secs(3), host_handle).await.unwrap();
     assert_eq!(*status_rx.borrow(), HostStatus::Stopped);

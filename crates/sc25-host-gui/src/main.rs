@@ -13,22 +13,25 @@ use eframe::egui::{
 };
 use sc25_host::{
     copy_text_to_clipboard, spawn_host_engine, ActiveSessionInfo, FriendlyError, HostConfig,
-    HostHandle, HostStatus, DEFAULT_RELAY_ADDR, RELAY_ENV_VAR,
+    HostHandle, HostStatus, ScanReason, DEFAULT_RELAY_ADDR, RELAY_ENV_VAR,
 };
 use tokio::task::JoinHandle;
 
 use crate::i18n::{Language, Strings};
 use crate::theme::{
     apply_carbon_theme, card_frame, hero_card_frame, paint_badge_pill, paint_brand_mark,
-    paint_copper_button, paint_lang_selector, paint_secondary_button, paint_status_badge,
-    paint_step_number, paint_toggle_switch, BG_CARBON, BORDER_CRISP, COPPER, COPPER_HOVER,
-    STATUS_AMBER, STATUS_GREEN, STATUS_RED, SURFACE_SUBTLE, TEXT_PRIMARY, TEXT_SECONDARY,
+    paint_compact_copper_button, paint_copper_button, paint_lang_selector, paint_secondary_button,
+    paint_status_badge, paint_step_number, paint_toggle_switch, BG_CARBON, BORDER_CRISP, COPPER,
+    COPPER_HOVER, STATUS_AMBER, STATUS_GREEN, STATUS_RED, SURFACE_SUBTLE, TEXT_PRIMARY,
+    TEXT_SECONDARY,
 };
 
 const WEB_DIRECTORY_URL: &str = "https://sc25-web.pages.dev/";
 const COPY_FEEDBACK_DURATION: Duration = Duration::from_secs(2);
+const PASSWORD_SYNC_FEEDBACK_DURATION: Duration = Duration::from_secs(3);
 const SHUTDOWN_GRACE_TIMEOUT: Duration = Duration::from_millis(500);
 const GUI_MAX_REGISTER_ATTEMPTS: u32 = 6;
+const MAX_PASSWORD_INPUT_CHARS: usize = 48;
 
 fn build_gui_host_config() -> HostConfig {
     let relay = std::env::var(RELAY_ENV_VAR)
@@ -82,6 +85,9 @@ struct Sc25HostApp {
     lang: Language,
     status: HostStatus,
     desired_public: bool,
+    share_password: bool,
+    password_input: String,
+    password_synced_until: Option<Instant>,
     auto_copied_address: Option<String>,
     copied_until: Option<Instant>,
     closing_started: Option<Instant>,
@@ -106,8 +112,13 @@ impl Sc25HostApp {
             watcher_task: None,
             egui_ctx: cc.egui_ctx.clone(),
             lang: Language::Es,
-            status: HostStatus::Scanning,
+            status: HostStatus::Scanning {
+                reason: ScanReason::Initial,
+            },
             desired_public: false,
+            share_password: false,
+            password_input: String::new(),
+            password_synced_until: None,
             auto_copied_address: None,
             copied_until: None,
             closing_started: None,
@@ -117,6 +128,27 @@ impl Sc25HostApp {
 
         app.start_engine();
         app
+    }
+
+    fn reset_password_ui(&mut self) {
+        self.share_password = false;
+        self.password_input.clear();
+        self.password_synced_until = None;
+    }
+
+    fn apply_public_password(&mut self) {
+        let trimmed = self.password_input.trim().to_owned();
+        if trimmed.is_empty() {
+            if let Some(ref handle) = self.handle {
+                let _ = handle.set_public_password(None);
+            }
+            self.password_synced_until = None;
+            return;
+        }
+        if let Some(ref handle) = self.handle {
+            let _ = handle.set_public_password(Some(trimmed));
+        }
+        self.password_synced_until = Some(Instant::now() + PASSWORD_SYNC_FEEDBACK_DURATION);
     }
 
     fn start_engine(&mut self) {
@@ -144,8 +176,11 @@ impl Sc25HostApp {
             ctx_clone.request_repaint();
         });
 
-        self.status = HostStatus::Scanning;
+        self.status = HostStatus::Scanning {
+            reason: ScanReason::Initial,
+        };
         self.auto_copied_address = None;
+        self.reset_password_ui();
         self.handle = Some(handle);
         self.engine_task = Some(engine_task);
         self.watcher_task = Some(watcher_task);
@@ -177,27 +212,45 @@ impl Sc25HostApp {
     }
 
     fn sync_status(&mut self) {
+        let was_active = matches!(self.status, HostStatus::Active(_));
         if let Some(ref handle) = self.handle {
             self.status = handle.status();
         }
 
-        // Auto-copy to clipboard the first time we obtain a live public address.
-        if let HostStatus::Active(ref info) = self.status {
+        // Auto-copy to clipboard the first time we obtain a live public address, and reset
+        // transient password UI if the world closes or stops requiring a password.
+        let active_snapshot = match &self.status {
+            HostStatus::Active(info) => Some((info.public_address.clone(), info.password_required)),
+            _ => None,
+        };
+        if let Some((public_address, password_required)) = active_snapshot {
             let needs_auto_copy = self
                 .auto_copied_address
                 .as_deref()
-                .map(|prev| prev != info.public_address.as_str())
+                .map(|prev| prev != public_address.as_str())
                 .unwrap_or(true);
             if needs_auto_copy {
-                let addr = info.public_address.clone();
-                self.auto_copied_address = Some(addr.clone());
-                self.trigger_copy(&addr);
+                self.auto_copied_address = Some(public_address.clone());
+                self.trigger_copy(&public_address);
             }
+            if !password_required || !self.desired_public {
+                self.reset_password_ui();
+            }
+        } else if was_active {
+            self.auto_copied_address = None;
+            self.copied_until = None;
+            self.reset_password_ui();
         }
     }
 
     fn is_copied_active(&self) -> bool {
         self.copied_until
+            .map(|until| Instant::now() < until)
+            .unwrap_or(false)
+    }
+
+    fn is_password_sync_banner_active(&self) -> bool {
+        self.password_synced_until
             .map(|until| Instant::now() < until)
             .unwrap_or(false)
     }
@@ -217,7 +270,7 @@ impl Sc25HostApp {
         } else {
             let phase = self.started_at.elapsed().as_secs_f32() * 3.0;
             match self.status {
-                HostStatus::Scanning => (STATUS_AMBER, s.status_scanning, Some(phase)),
+                HostStatus::Scanning { .. } => (STATUS_AMBER, s.status_scanning, Some(phase)),
                 HostStatus::Connecting => (STATUS_AMBER, s.status_connecting, Some(phase)),
                 HostStatus::Active(_) => (STATUS_GREEN, s.status_active, None),
                 HostStatus::Error(_) => (STATUS_RED, s.status_error, None),
@@ -243,9 +296,33 @@ impl Sc25HostApp {
         paint_status_badge(ui, dot_color, badge_label, pulse);
     }
 
-    fn render_scanning_card(&self, ui: &mut egui::Ui, s: &Strings) {
+    fn render_scanning_card(&self, ui: &mut egui::Ui, reason: ScanReason, s: &Strings) {
         card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
+
+            if reason == ScanReason::WorldClosed {
+                Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(0xF5, 0x9E, 0x0B, 24))
+                    .stroke(Stroke::new(
+                        1.0,
+                        Color32::from_rgba_unmultiplied(0xF5, 0x9E, 0x0B, 95),
+                    ))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(11))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(s.world_closed_notice)
+                                    .size(12.5)
+                                    .color(STATUS_AMBER),
+                            )
+                            .wrap(),
+                        );
+                    });
+                ui.add_space(12.0);
+            }
+
             ui.label(
                 RichText::new(s.scanning_title)
                     .size(16.0)
@@ -504,6 +581,9 @@ impl Sc25HostApp {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if paint_toggle_switch(ui, &mut is_public) {
                         self.desired_public = is_public;
+                        if !is_public {
+                            self.reset_password_ui();
+                        }
                         if let Some(ref handle) = self.handle {
                             let _ = handle.set_public(is_public);
                         }
@@ -538,6 +618,95 @@ impl Sc25HostApp {
                     TEXT_SECONDARY,
                     s.visibility_private_badge,
                 );
+            }
+
+            // Optional shared public password block (strictly opt-in, only when public + world has password)
+            if self.desired_public && info.password_required {
+                ui.add_space(12.0);
+                let (divider_rect, _) = ui.allocate_exact_size(
+                    egui::Vec2::new(ui.available_width(), 1.0),
+                    egui::Sense::hover(),
+                );
+                ui.painter().rect_filled(divider_rect, 0.0, BORDER_CRISP);
+                ui.add_space(10.0);
+
+                let mut share_pw = self.share_password;
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(s.share_password_title)
+                            .size(13.0)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if paint_toggle_switch(ui, &mut share_pw) {
+                            self.share_password = share_pw;
+                            if !share_pw {
+                                self.password_synced_until = None;
+                                if let Some(ref handle) = self.handle {
+                                    let _ = handle.set_public_password(None);
+                                }
+                            }
+                        }
+                    });
+                });
+
+                if self.share_password {
+                    ui.add_space(8.0);
+                    let mut submit_now = false;
+                    let apply_enabled = !self.password_input.trim().is_empty();
+
+                    ui.horizontal(|ui| {
+                        let input_width = (ui.available_width() - 84.0).max(120.0);
+                        let resp = ui.add_sized(
+                            egui::Vec2::new(input_width, 30.0),
+                            egui::TextEdit::singleline(&mut self.password_input)
+                                .char_limit(MAX_PASSWORD_INPUT_CHARS)
+                                .hint_text(
+                                    RichText::new(s.share_password_hint)
+                                        .size(12.5)
+                                        .color(TEXT_SECONDARY),
+                                )
+                                .margin(Margin::symmetric(10, 6)),
+                        );
+                        if resp.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            && apply_enabled
+                        {
+                            submit_now = true;
+                        }
+                        if paint_compact_copper_button(ui, s.share_password_apply, apply_enabled)
+                            .clicked()
+                        {
+                            submit_now = true;
+                        }
+                    });
+
+                    if submit_now {
+                        self.apply_public_password();
+                    }
+
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(s.share_password_warning)
+                                .size(11.5)
+                                .color(STATUS_AMBER),
+                        )
+                        .wrap(),
+                    );
+
+                    if self.is_password_sync_banner_active() || info.public_password.is_some() {
+                        ui.add_space(6.0);
+                        paint_badge_pill(
+                            ui,
+                            Color32::from_rgba_unmultiplied(0x34, 0xD3, 0x99, 26),
+                            Color32::from_rgba_unmultiplied(0x34, 0xD3, 0x99, 85),
+                            STATUS_GREEN,
+                            s.share_password_synced,
+                        );
+                    }
+                }
             }
         });
     }
@@ -612,15 +781,35 @@ impl eframe::App for Sc25HostApp {
             return;
         }
 
-        // Low-overhead periodic repaints only for subtle scanning/connecting pulse or copy banner timer.
-        if matches!(self.status, HostStatus::Scanning | HostStatus::Connecting) {
+        // Low-overhead periodic repaints only for subtle scanning/connecting pulse or feedback timers.
+        if matches!(
+            self.status,
+            HostStatus::Scanning { .. } | HostStatus::Connecting
+        ) {
             ctx.request_repaint_after(Duration::from_millis(200));
-        } else if let Some(until) = self.copied_until {
+        } else {
             let now = Instant::now();
-            if now < until {
-                ctx.request_repaint_after(until.saturating_duration_since(now));
-            } else {
-                self.copied_until = None;
+            let mut next_wake: Option<Duration> = None;
+
+            if let Some(until) = self.copied_until {
+                if now < until {
+                    next_wake = Some(until.saturating_duration_since(now));
+                } else {
+                    self.copied_until = None;
+                }
+            }
+
+            if let Some(until) = self.password_synced_until {
+                if now < until {
+                    let rem = until.saturating_duration_since(now);
+                    next_wake = Some(next_wake.map_or(rem, |prev| prev.min(rem)));
+                } else {
+                    self.password_synced_until = None;
+                }
+            }
+
+            if let Some(delay) = next_wake {
+                ctx.request_repaint_after(delay);
             }
         }
     }
@@ -655,7 +844,9 @@ impl eframe::App for Sc25HostApp {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| match &status_snapshot {
-                        HostStatus::Scanning => self.render_scanning_card(ui, s),
+                        HostStatus::Scanning { reason } => {
+                            self.render_scanning_card(ui, *reason, s);
+                        }
                         HostStatus::Connecting => self.render_connecting_card(ui, s),
                         HostStatus::Active(info) => self.render_active_view(ui, info, s),
                         HostStatus::Error(err) => self.render_error_card(ui, *err, s),
@@ -684,9 +875,9 @@ impl eframe::App for Sc25HostApp {
 fn main() -> eframe::Result {
     let viewport = egui::ViewportBuilder::default()
         .with_title("SC25 Host")
-        .with_inner_size([440.0, 560.0])
-        .with_min_inner_size([400.0, 500.0])
-        .with_max_inner_size([560.0, 720.0])
+        .with_inner_size([440.0, 620.0])
+        .with_min_inner_size([400.0, 520.0])
+        .with_max_inner_size([560.0, 780.0])
         .with_icon(Arc::new(icon::window_icon_data()));
 
     let options = eframe::NativeOptions {

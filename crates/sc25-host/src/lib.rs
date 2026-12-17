@@ -25,8 +25,8 @@ use sc25_proto::sc25::{
     build_scdq, parse_scsi, DiscoveryFlag, ServerInfo, PORT_SCAN_END, PORT_SCAN_START,
 };
 use sc25_proto::tunnel::{
-    reject_reason_str, TunnelMessage, MAX_GAME_DATAGRAM_LEN, MAX_ROOM_META_SCSI_LEN,
-    MAX_TUNNEL_DATAGRAM_LEN,
+    reject_reason_str, sanitize_public_password, TunnelMessage, MAX_GAME_DATAGRAM_LEN,
+    MAX_ROOM_META_SCSI_LEN, MAX_TUNNEL_DATAGRAM_LEN,
 };
 use tokio::net::{lookup_host, UdpSocket};
 use tokio::sync::{mpsc, watch};
@@ -38,6 +38,8 @@ pub const DEFAULT_RELAY_ADDR: &str = "relay.laniatek.online:40199";
 pub const RELAY_ENV_VAR: &str = "SC25_RELAY";
 /// Environment variable name to opt into publishing the room in the public directory (`SC25_PUBLIC=1`).
 pub const PUBLIC_ENV_VAR: &str = "SC25_PUBLIC";
+/// Environment variable name for an optional shared password when `--public` is enabled.
+pub const PUBLIC_PASSWORD_ENV_VAR: &str = "SC25_PUBLIC_PASSWORD";
 /// Interval between local Survivalcraft 2.5 discovery scans during autodetection.
 pub const DEFAULT_DETECT_INTERVAL: Duration = Duration::from_secs(2);
 /// Probe listen window per discovery scan iteration.
@@ -46,11 +48,15 @@ pub const DEFAULT_DETECT_PROBE_WINDOW: Duration = Duration::from_millis(500);
 pub const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 /// Number of consecutive missed `KeepAliveAck`s before automatically re-registering.
 pub const DEFAULT_KEEPALIVE_MISS_THRESHOLD: u32 = 3;
-/// Default interval between periodic local `SCSI` refreshes while a session is active.
+/// Default interval between active local world health/status probes (`SCDQ`).
+pub const DEFAULT_WORLD_PROBE_INTERVAL: Duration = Duration::from_secs(4);
+/// Consecutive failed local world probes before treating the world as closed (`~12 s` at 4 s).
+pub const DEFAULT_WORLD_CLOSE_FAIL_THRESHOLD: u32 = 3;
+/// Default minimum interval between periodic `RoomMeta` TTL refreshes to the relay.
 pub const DEFAULT_META_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 /// Timeout for each periodic local `SCSI` metadata probe.
 pub const DEFAULT_META_PROBE_TIMEOUT: Duration = Duration::from_millis(800);
-/// Consecutive failed local `SCSI` probes before temporarily unpublishing a public room.
+/// Consecutive failed local `SCSI` probes before temporarily unpublishing a public room in `--no-wait` mode.
 pub const DEFAULT_META_FAIL_THRESHOLD: u32 = 3;
 /// Default local peer socket inactivity timeout (slightly longer than relay's 90 s default).
 pub const DEFAULT_LOCAL_PEER_TIMEOUT: Duration = Duration::from_secs(105);
@@ -64,13 +70,25 @@ const UDP_RECV_BUF_LEN: usize = 2048;
 const WSAEMSGSIZE: i32 = 10040;
 
 /// Live control commands accepted by the decoupled host engine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostCommand {
     /// Dynamically shows (`true`) or hides (`false`) the room in the public directory
     /// without restarting the tunnel or disconnecting active players.
     SetPublic(bool),
+    /// Dynamically updates or clears the optional shared password for public listings
+    /// without restarting the tunnel or disconnecting active players.
+    SetPublicPassword(Option<String>),
     /// Gracefully closes the active session, sends `Unregister`, and stops the engine.
     Shutdown,
+}
+
+/// Reason why the host engine is currently scanning for a local Survivalcraft 2.5 world.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanReason {
+    /// Initial startup before a local world has been detected.
+    Initial,
+    /// A previously active local world closed and the engine is waiting for a new one.
+    WorldClosed,
 }
 
 /// High-level, user-friendly error categories emitted by the host engine.
@@ -116,6 +134,8 @@ pub struct ActiveSessionInfo {
     pub game_version: String,
     /// Whether this room is currently opted into the public directory.
     pub is_public: bool,
+    /// Optional password currently shared on the public directory (always `None` when private or passwordless).
+    pub public_password: Option<String>,
     /// Number of currently active tunneled peer connections.
     pub active_peers: usize,
 }
@@ -125,6 +145,7 @@ impl ActiveSessionInfo {
         public_addr: SocketAddr,
         server_info: Option<&ServerInfo>,
         is_public: bool,
+        public_password: Option<String>,
         active_peers: usize,
     ) -> Self {
         let mut info = Self {
@@ -136,10 +157,14 @@ impl ActiveSessionInfo {
             password_required: false,
             game_version: String::new(),
             is_public,
+            public_password: None,
             active_peers,
         };
         if let Some(world) = server_info {
             info.apply_server_info(world);
+        }
+        if info.is_public && info.password_required {
+            info.public_password = public_password;
         }
         info
     }
@@ -151,6 +176,9 @@ impl ActiveSessionInfo {
         self.max_players = world.max_players;
         self.password_required = world.password_required();
         self.game_version.clone_from(&world.game_version);
+        if !self.password_required {
+            self.public_password = None;
+        }
     }
 }
 
@@ -158,7 +186,7 @@ impl ActiveSessionInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostStatus {
     /// Waiting for the user to open a multiplayer world in Survivalcraft 2.5.
-    Scanning,
+    Scanning { reason: ScanReason },
     /// Local world detected; connecting and registering the tunnel.
     Connecting,
     /// Tunnel is live and ready for friends to join.
@@ -182,6 +210,13 @@ impl HostHandle {
         self.cmd_tx.send(HostCommand::SetPublic(public)).is_ok()
     }
 
+    /// Sends a live update for the optional shared password on the public directory.
+    pub fn set_public_password(&self, password: Option<String>) -> bool {
+        self.cmd_tx
+            .send(HostCommand::SetPublicPassword(password))
+            .is_ok()
+    }
+
     /// Requests a graceful shutdown (unregisters the room immediately).
     pub fn shutdown(&self) -> bool {
         self.cmd_tx.send(HostCommand::Shutdown).is_ok()
@@ -202,7 +237,9 @@ impl HostHandle {
 /// alongside its background task [`JoinHandle`].
 pub fn spawn_host_engine(config: HostConfig) -> (HostHandle, JoinHandle<io::Result<()>>) {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-    let (status_tx, status_rx) = watch::channel(HostStatus::Scanning);
+    let (status_tx, status_rx) = watch::channel(HostStatus::Scanning {
+        reason: ScanReason::Initial,
+    });
     let join_handle =
         tokio::spawn(async move { run_host_with_control(config, cmd_rx, status_tx, None).await });
     (HostHandle { cmd_tx, status_rx }, join_handle)
@@ -221,6 +258,9 @@ pub struct HostConfig {
     pub copy_to_clipboard: bool,
     /// Opt-in flag to publish this room's sanitized `SCSI` metadata to the relay's public directory.
     pub public_listing: bool,
+    /// Optional password shared on the public directory (only active when `public_listing` is `true`
+    /// and the local world requires a password).
+    pub public_password: Option<String>,
     /// Whether to print human-readable status banners and logs to stdout/stderr.
     /// Defaults to `true` for CLI compatibility; GUI/FFI callers should set this to `false`.
     pub emit_console_logs: bool,
@@ -235,11 +275,15 @@ pub struct HostConfig {
     pub keepalive_interval: Duration,
     /// Consecutive missed `KeepAliveAck`s before re-registering.
     pub keepalive_miss_threshold: u32,
-    /// Interval between periodic local `SCSI` refreshes while active.
+    /// Interval between active local world health/status probes (`SCDQ`).
+    pub world_probe_interval: Duration,
+    /// Consecutive failed local world probes before closing the tunnel and returning to scanning.
+    pub world_close_fail_threshold: u32,
+    /// Minimum interval between periodic `RoomMeta` TTL refreshes while public.
     pub meta_refresh_interval: Duration,
     /// Timeout per local `SCSI` metadata probe.
     pub meta_probe_timeout: Duration,
-    /// Consecutive failed local `SCSI` probes before temporarily hiding a public room.
+    /// Consecutive failed local `SCSI` probes before temporarily hiding a public room in `--no-wait` mode.
     pub meta_fail_threshold: u32,
     /// Local inactivity timeout after which a peer's local UDP socket is closed.
     pub local_peer_timeout: Duration,
@@ -258,12 +302,15 @@ impl HostConfig {
             no_wait: false,
             copy_to_clipboard: true,
             public_listing: false,
+            public_password: None,
             emit_console_logs: true,
             max_register_attempts: None,
             detect_interval: DEFAULT_DETECT_INTERVAL,
             detect_probe_window: DEFAULT_DETECT_PROBE_WINDOW,
             keepalive_interval: DEFAULT_KEEPALIVE_INTERVAL,
             keepalive_miss_threshold: DEFAULT_KEEPALIVE_MISS_THRESHOLD,
+            world_probe_interval: DEFAULT_WORLD_PROBE_INTERVAL,
+            world_close_fail_threshold: DEFAULT_WORLD_CLOSE_FAIL_THRESHOLD,
             meta_refresh_interval: DEFAULT_META_REFRESH_INTERVAL,
             meta_probe_timeout: DEFAULT_META_PROBE_TIMEOUT,
             meta_fail_threshold: DEFAULT_META_FAIL_THRESHOLD,
@@ -296,6 +343,12 @@ impl HostConfig {
         }
         if self.keepalive_miss_threshold == 0 {
             return Err(String::from("keepalive_miss_threshold must be > 0"));
+        }
+        if self.world_probe_interval.is_zero() {
+            return Err(String::from("world_probe_interval must be > 0"));
+        }
+        if self.world_close_fail_threshold == 0 {
+            return Err(String::from("world_close_fail_threshold must be > 0"));
         }
         if self.meta_refresh_interval.is_zero() {
             return Err(String::from("meta_refresh_interval must be > 0"));
@@ -335,6 +388,7 @@ pub struct HostSessionInfo {
     pub public_port: u16,
     pub local_port: u16,
     pub public_listing: bool,
+    pub public_password: Option<String>,
     pub server_info: Option<ServerInfo>,
 }
 
@@ -354,22 +408,31 @@ pub fn print_usage() {
     println!(
         "    --public                    Publish this room in the public directory (or set {PUBLIC_ENV_VAR}=1; private by default)"
     );
+    println!(
+        "    --public-password <PASS>    Optional password to share on the public list (only with --public; env: {PUBLIC_PASSWORD_ENV_VAR})"
+    );
     println!("    --no-clipboard              Disable automatic clipboard copy of Server Address on Windows");
     println!("    --pause-on-exit             Wait for Enter before closing the console window");
     println!("    -h, --help                  Show this help message");
 }
 
-/// Parses command-line arguments (without argv[0]) into [`CliOptions`], reading `SC25_RELAY`
-/// and `SC25_PUBLIC` from the process environment when CLI flags are omitted.
+/// Parses command-line arguments (without argv[0]) into [`CliOptions`], reading `SC25_RELAY`,
+/// `SC25_PUBLIC`, and `SC25_PUBLIC_PASSWORD` from the process environment when CLI flags are omitted.
 pub fn parse_args(args: &[String]) -> Result<CliOptions, String> {
     let env_relay = std::env::var(RELAY_ENV_VAR).ok();
     let env_public = std::env::var(PUBLIC_ENV_VAR).ok();
-    parse_args_with_envs(args, env_relay.as_deref(), env_public.as_deref())
+    let env_public_password = std::env::var(PUBLIC_PASSWORD_ENV_VAR).ok();
+    parse_args_with_all_envs(
+        args,
+        env_relay.as_deref(),
+        env_public.as_deref(),
+        env_public_password.as_deref(),
+    )
 }
 
 /// Parses command-line arguments with an explicit optional `SC25_RELAY` environment value.
 pub fn parse_args_with_env(args: &[String], env_relay: Option<&str>) -> Result<CliOptions, String> {
-    parse_args_with_envs(args, env_relay, None)
+    parse_args_with_all_envs(args, env_relay, None, None)
 }
 
 /// Parses command-line arguments with explicit optional `SC25_RELAY` and `SC25_PUBLIC` values.
@@ -378,10 +441,22 @@ pub fn parse_args_with_envs(
     env_relay: Option<&str>,
     env_public: Option<&str>,
 ) -> Result<CliOptions, String> {
+    parse_args_with_all_envs(args, env_relay, env_public, None)
+}
+
+/// Parses command-line arguments with explicit optional `SC25_RELAY`, `SC25_PUBLIC`, and
+/// `SC25_PUBLIC_PASSWORD` values.
+pub fn parse_args_with_all_envs(
+    args: &[String],
+    env_relay: Option<&str>,
+    env_public: Option<&str>,
+    env_public_password: Option<&str>,
+) -> Result<CliOptions, String> {
     let mut relay: Option<String> = None;
     let mut local_port: Option<u16> = None;
     let mut no_wait = false;
     let mut public_flag = false;
+    let mut public_password_cli: Option<String> = None;
     let mut no_clipboard = false;
     let mut pause_on_exit = false;
     let mut show_help = false;
@@ -398,6 +473,13 @@ pub fn parse_args_with_envs(
             }
             "--public" => {
                 public_flag = true;
+            }
+            "--public-password" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| String::from("missing value for --public-password"))?;
+                public_password_cli = Some(value.clone());
             }
             "--no-clipboard" => {
                 no_clipboard = true;
@@ -424,6 +506,8 @@ pub fn parse_args_with_envs(
                     relay = Some(val.to_owned());
                 } else if let Some(val) = other.strip_prefix("--local-port=") {
                     local_port = Some(parse_port_arg(val)?);
+                } else if let Some(val) = other.strip_prefix("--public-password=") {
+                    public_password_cli = Some(val.to_owned());
                 } else {
                     return Err(format!("unknown argument: '{other}'"));
                 }
@@ -449,11 +533,20 @@ pub fn parse_args_with_envs(
     };
 
     let public_listing = public_flag || parse_env_bool(env_public);
+    let public_password = if public_listing {
+        public_password_cli
+            .as_deref()
+            .or(env_public_password)
+            .and_then(sanitize_public_password)
+    } else {
+        None
+    };
 
     let mut config = HostConfig::new(relay_str);
     config.local_port = local_port;
     config.no_wait = no_wait;
     config.public_listing = public_listing;
+    config.public_password = public_password;
     config.copy_to_clipboard = !no_clipboard;
     config.validate()?;
 
@@ -529,7 +622,9 @@ pub async fn run_host(
     session_tx: Option<watch::Sender<Option<HostSessionInfo>>>,
 ) -> io::Result<()> {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-    let (status_tx, _status_rx) = watch::channel(HostStatus::Scanning);
+    let (status_tx, _status_rx) = watch::channel(HostStatus::Scanning {
+        reason: ScanReason::Initial,
+    });
 
     let forwarder = tokio::spawn(async move {
         if *shutdown_rx.borrow() {
@@ -563,11 +658,37 @@ pub async fn run_host_with_control(
 
     let emit_logs = config.emit_console_logs;
     let mut is_public = config.public_listing;
+    let mut public_password = if is_public {
+        config
+            .public_password
+            .as_deref()
+            .and_then(sanitize_public_password)
+    } else {
+        None
+    };
+    let mut scan_reason = ScanReason::Initial;
 
-    publish_status(&status_tx, HostStatus::Scanning);
+    'outer_world: loop {
+        if drain_pending_commands(&mut cmd_rx, &mut is_public, &mut public_password) {
+            publish_status(&status_tx, HostStatus::Stopped);
+            break;
+        }
 
-    let (local_port, mut server_info, mut initial_raw_scsi) =
-        match detect_or_wait_local_world(&config, &mut cmd_rx, &mut is_public).await {
+        publish_status(
+            &status_tx,
+            HostStatus::Scanning {
+                reason: scan_reason,
+            },
+        );
+
+        let (local_port, mut server_info, mut initial_raw_scsi) = match detect_or_wait_local_world(
+            &config,
+            &mut cmd_rx,
+            &mut is_public,
+            &mut public_password,
+        )
+        .await
+        {
             Ok(Some(found)) => found,
             Ok(None) => {
                 if emit_logs {
@@ -582,161 +703,198 @@ pub async fn run_host_with_control(
             }
         };
 
-    publish_status(&status_tx, HostStatus::Connecting);
-
-    let relay_addr = match resolve_relay_addr_inner(&config.relay, emit_logs).await {
-        Ok(addr) => addr,
-        Err(err) => {
-            publish_status(&status_tx, HostStatus::Error(FriendlyError::NoInternet));
-            return Err(err);
-        }
-    };
-    if emit_logs {
-        println!("[host] relay resolved: {} -> {relay_addr}", config.relay);
-    }
-
-    let local_target = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), local_port);
-    let relay_bind = if relay_addr.is_ipv6() {
-        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
-    } else {
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
-    };
-    let relay_sock = match UdpSocket::bind(relay_bind).await {
-        Ok(sock) => Arc::new(sock),
-        Err(err) => {
-            publish_status(
-                &status_tx,
-                HostStatus::Error(FriendlyError::ServiceUnavailable),
-            );
-            return Err(err);
-        }
-    };
-
-    // Outer loop handles initial registration and automatic re-registration after relay restarts.
-    loop {
-        if drain_pending_commands(&mut cmd_rx, &mut is_public) {
-            publish_status(&status_tx, HostStatus::Stopped);
-            break;
+        // Never carry a shared password into a world that does not require one or into a private room.
+        if !is_public
+            || server_info
+                .as_ref()
+                .is_some_and(|world| !world.password_required())
+        {
+            public_password = None;
         }
 
         publish_status(&status_tx, HostStatus::Connecting);
 
-        let (tunnel_id, token, public_port) = match register_with_backoff(
-            &relay_sock,
-            relay_addr,
-            &config,
-            &mut cmd_rx,
-            &mut is_public,
-        )
-        .await
-        {
-            Ok(RegisterOutcome::Registered {
+        let relay_addr = match resolve_relay_addr_inner(&config.relay, emit_logs).await {
+            Ok(addr) => addr,
+            Err(err) => {
+                publish_status(&status_tx, HostStatus::Error(FriendlyError::NoInternet));
+                return Err(err);
+            }
+        };
+        if emit_logs {
+            println!("[host] relay resolved: {} -> {relay_addr}", config.relay);
+        }
+
+        let local_target = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), local_port);
+        let relay_bind = if relay_addr.is_ipv6() {
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+        } else {
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+        };
+        let relay_sock = match UdpSocket::bind(relay_bind).await {
+            Ok(sock) => Arc::new(sock),
+            Err(err) => {
+                publish_status(
+                    &status_tx,
+                    HostStatus::Error(FriendlyError::ServiceUnavailable),
+                );
+                return Err(err);
+            }
+        };
+
+        // Inner loop handles initial registration and automatic re-registration after relay restarts.
+        loop {
+            if drain_pending_commands(&mut cmd_rx, &mut is_public, &mut public_password) {
+                publish_status(&status_tx, HostStatus::Stopped);
+                break 'outer_world;
+            }
+
+            publish_status(&status_tx, HostStatus::Connecting);
+
+            let (tunnel_id, token, public_port) = match register_with_backoff(
+                &relay_sock,
+                relay_addr,
+                &config,
+                &mut cmd_rx,
+                &mut is_public,
+                &mut public_password,
+            )
+            .await
+            {
+                Ok(RegisterOutcome::Registered {
+                    tunnel_id,
+                    token,
+                    public_port,
+                }) => (tunnel_id, token, public_port),
+                Ok(RegisterOutcome::Shutdown) => {
+                    publish_status(&status_tx, HostStatus::Stopped);
+                    break 'outer_world;
+                }
+                Ok(RegisterOutcome::AttemptsExhausted) => {
+                    publish_status(
+                        &status_tx,
+                        HostStatus::Error(FriendlyError::ServiceUnavailable),
+                    );
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "timed out waiting for tunnel registration",
+                    ));
+                }
+                Err(err) => {
+                    publish_status(
+                        &status_tx,
+                        HostStatus::Error(FriendlyError::ServiceUnavailable),
+                    );
+                    return Err(err);
+                }
+            };
+
+            if !is_public
+                || server_info
+                    .as_ref()
+                    .is_some_and(|world| !world.password_required())
+            {
+                public_password = None;
+            }
+
+            let public_addr = SocketAddr::new(relay_addr.ip(), public_port);
+            let mut session_info = HostSessionInfo {
                 tunnel_id,
                 token,
+                relay_addr,
+                public_addr,
                 public_port,
-            }) => (tunnel_id, token, public_port),
-            Ok(RegisterOutcome::Shutdown) => {
-                publish_status(&status_tx, HostStatus::Stopped);
-                break;
+                local_port,
+                public_listing: is_public,
+                public_password: public_password.clone(),
+                server_info: server_info.clone(),
+            };
+
+            let copied_to_clipboard = if config.copy_to_clipboard {
+                let addr_text = format_sc25_address(session_info.public_addr);
+                copy_text_to_clipboard_async(addr_text).await
+            } else {
+                false
+            };
+
+            if emit_logs {
+                print_tunnel_banner(&session_info, copied_to_clipboard);
             }
-            Ok(RegisterOutcome::AttemptsExhausted) => {
-                publish_status(
-                    &status_tx,
-                    HostStatus::Error(FriendlyError::ServiceUnavailable),
-                );
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "timed out waiting for tunnel registration",
-                ));
+
+            if let Some(ref tx) = session_tx {
+                let _ = tx.send(Some(session_info.clone()));
             }
-            Err(err) => {
-                publish_status(
-                    &status_tx,
-                    HostStatus::Error(FriendlyError::ServiceUnavailable),
-                );
-                return Err(err);
-            }
-        };
 
-        let public_addr = SocketAddr::new(relay_addr.ip(), public_port);
-        let mut session_info = HostSessionInfo {
-            tunnel_id,
-            token,
-            relay_addr,
-            public_addr,
-            public_port,
-            local_port,
-            public_listing: is_public,
-            server_info: server_info.clone(),
-        };
+            let active_info = ActiveSessionInfo::from_session(
+                public_addr,
+                server_info.as_ref(),
+                is_public,
+                public_password.clone(),
+                0,
+            );
+            publish_status(&status_tx, HostStatus::Active(active_info.clone()));
 
-        let copied_to_clipboard = if config.copy_to_clipboard {
-            let addr_text = format_sc25_address(session_info.public_addr);
-            copy_text_to_clipboard_async(addr_text).await
-        } else {
-            false
-        };
-
-        if emit_logs {
-            print_tunnel_banner(&session_info, copied_to_clipboard);
-        }
-
-        if let Some(ref tx) = session_tx {
-            let _ = tx.send(Some(session_info.clone()));
-        }
-
-        let active_info =
-            ActiveSessionInfo::from_session(public_addr, server_info.as_ref(), is_public, 0);
-        publish_status(&status_tx, HostStatus::Active(active_info.clone()));
-
-        let session_initial_scsi = initial_raw_scsi.take();
-        let outcome = match run_active_session(
-            &relay_sock,
-            relay_addr,
-            local_target,
-            tunnel_id,
-            token,
-            session_initial_scsi,
-            &config,
-            &mut cmd_rx,
-            &mut is_public,
-            &mut server_info,
-            &mut session_info,
-            active_info,
-            &status_tx,
-            session_tx.as_ref(),
-        )
-        .await
-        {
-            Ok(outcome) => outcome,
-            Err(err) => {
-                if let Some(ref tx) = session_tx {
-                    let _ = tx.send(None);
+            let session_initial_scsi = initial_raw_scsi.take();
+            let outcome = match run_active_session(
+                &relay_sock,
+                relay_addr,
+                local_target,
+                tunnel_id,
+                token,
+                session_initial_scsi,
+                &config,
+                &mut cmd_rx,
+                &mut is_public,
+                &mut public_password,
+                &mut server_info,
+                &mut session_info,
+                active_info,
+                &status_tx,
+                session_tx.as_ref(),
+            )
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    if let Some(ref tx) = session_tx {
+                        let _ = tx.send(None);
+                    }
+                    publish_status(
+                        &status_tx,
+                        HostStatus::Error(FriendlyError::ServiceUnavailable),
+                    );
+                    return Err(err);
                 }
-                publish_status(
-                    &status_tx,
-                    HostStatus::Error(FriendlyError::ServiceUnavailable),
-                );
-                return Err(err);
+            };
+
+            if let Some(ref tx) = session_tx {
+                let _ = tx.send(None);
             }
-        };
 
-        if let Some(ref tx) = session_tx {
-            let _ = tx.send(None);
-        }
-
-        match outcome {
-            SessionOutcome::Shutdown => {
-                send_unregister(&relay_sock, relay_addr, tunnel_id, token).await;
-                if emit_logs {
-                    println!("[host] unregistered tunnel 0x{tunnel_id:08x}; exiting cleanly.");
+            match outcome {
+                SessionOutcome::Shutdown => {
+                    send_unregister(&relay_sock, relay_addr, tunnel_id, token).await;
+                    if emit_logs {
+                        println!("[host] unregistered tunnel 0x{tunnel_id:08x}; exiting cleanly.");
+                    }
+                    publish_status(&status_tx, HostStatus::Stopped);
+                    break 'outer_world;
                 }
-                publish_status(&status_tx, HostStatus::Stopped);
-                break;
-            }
-            SessionOutcome::Reconnect => {
-                if emit_logs {
-                    println!("[host] re-registering tunnel with relay {relay_addr}...");
+                SessionOutcome::WorldClosed => {
+                    send_unregister(&relay_sock, relay_addr, tunnel_id, token).await;
+                    public_password = None;
+                    scan_reason = ScanReason::WorldClosed;
+                    if emit_logs {
+                        println!(
+                            "[host] mundo local cerrado; tunel 0x{tunnel_id:08x} liberado. Esperando un nuevo mundo..."
+                        );
+                    }
+                    continue 'outer_world;
+                }
+                SessionOutcome::Reconnect => {
+                    if emit_logs {
+                        println!("[host] re-registering tunnel with relay {relay_addr}...");
+                    }
                 }
             }
         }
@@ -756,17 +914,45 @@ fn publish_status(status_tx: &watch::Sender<HostStatus>, next: HostStatus) {
     });
 }
 
+fn apply_pre_session_command(
+    cmd: HostCommand,
+    is_public: &mut bool,
+    public_password: &mut Option<String>,
+) -> bool {
+    match cmd {
+        HostCommand::SetPublic(val) => {
+            *is_public = val;
+            if !val {
+                *public_password = None;
+            }
+            false
+        }
+        HostCommand::SetPublicPassword(pw) => {
+            *public_password = if *is_public {
+                pw.as_deref().and_then(sanitize_public_password)
+            } else {
+                None
+            };
+            false
+        }
+        HostCommand::Shutdown => true,
+    }
+}
+
 /// Drains any already-queued commands. Returns `true` if shutdown was requested or the channel closed.
 fn drain_pending_commands(
     cmd_rx: &mut mpsc::UnboundedReceiver<HostCommand>,
     is_public: &mut bool,
+    public_password: &mut Option<String>,
 ) -> bool {
     loop {
         match cmd_rx.try_recv() {
-            Ok(HostCommand::SetPublic(val)) => *is_public = val,
-            Ok(HostCommand::Shutdown) | Err(mpsc::error::TryRecvError::Disconnected) => {
-                return true;
+            Ok(cmd) => {
+                if apply_pre_session_command(cmd, is_public, public_password) {
+                    return true;
+                }
             }
+            Err(mpsc::error::TryRecvError::Disconnected) => return true,
             Err(mpsc::error::TryRecvError::Empty) => return false,
         }
     }
@@ -784,6 +970,7 @@ enum RegisterOutcome {
 
 enum SessionOutcome {
     Shutdown,
+    WorldClosed,
     Reconnect,
 }
 
@@ -791,8 +978,9 @@ async fn detect_or_wait_local_world(
     config: &HostConfig,
     cmd_rx: &mut mpsc::UnboundedReceiver<HostCommand>,
     is_public: &mut bool,
+    public_password: &mut Option<String>,
 ) -> io::Result<Option<(u16, Option<ServerInfo>, Option<Vec<u8>>)>> {
-    if drain_pending_commands(cmd_rx, is_public) {
+    if drain_pending_commands(cmd_rx, is_public, public_password) {
         return Ok(None);
     }
 
@@ -829,13 +1017,18 @@ async fn detect_or_wait_local_world(
     };
 
     loop {
-        if drain_pending_commands(cmd_rx, is_public) {
+        if drain_pending_commands(cmd_rx, is_public, public_password) {
             return Ok(None);
         }
 
-        if let Some((port, info, raw_scsi)) =
-            probe_local_ports_with_cmd(&ports, config.detect_probe_window, cmd_rx, is_public)
-                .await?
+        if let Some((port, info, raw_scsi)) = probe_local_ports_with_cmd(
+            &ports,
+            config.detect_probe_window,
+            cmd_rx,
+            is_public,
+            public_password,
+        )
+        .await?
         {
             if config.emit_console_logs {
                 println!(
@@ -850,7 +1043,7 @@ async fn detect_or_wait_local_world(
             return Ok(Some((port, Some(info), Some(raw_scsi))));
         }
 
-        if drain_pending_commands(cmd_rx, is_public) {
+        if drain_pending_commands(cmd_rx, is_public, public_password) {
             return Ok(None);
         }
 
@@ -862,8 +1055,12 @@ async fn detect_or_wait_local_world(
                 biased;
                 cmd = cmd_rx.recv() => {
                     match cmd {
-                        Some(HostCommand::SetPublic(val)) => *is_public = val,
-                        Some(HostCommand::Shutdown) | None => return Ok(None),
+                        Some(cmd) => {
+                            if apply_pre_session_command(cmd, is_public, public_password) {
+                                return Ok(None);
+                            }
+                        }
+                        None => return Ok(None),
                     }
                 }
                 _ = &mut sleep => break,
@@ -877,6 +1074,7 @@ async fn probe_local_ports_with_cmd(
     window: Duration,
     cmd_rx: &mut mpsc::UnboundedReceiver<HostCommand>,
     is_public: &mut bool,
+    public_password: &mut Option<String>,
 ) -> io::Result<Option<(u16, ServerInfo, Vec<u8>)>> {
     let sock = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await?;
     let echo_time = current_unix_secs_f64();
@@ -899,8 +1097,12 @@ async fn probe_local_ports_with_cmd(
             biased;
             cmd = cmd_rx.recv() => {
                 match cmd {
-                    Some(HostCommand::SetPublic(val)) => *is_public = val,
-                    Some(HostCommand::Shutdown) | None => return Ok(None),
+                    Some(cmd) => {
+                        if apply_pre_session_command(cmd, is_public, public_password) {
+                            return Ok(None);
+                        }
+                    }
+                    None => return Ok(None),
                 }
             }
             _ = &mut sleep => {
@@ -984,6 +1186,7 @@ async fn register_with_backoff(
     config: &HostConfig,
     cmd_rx: &mut mpsc::UnboundedReceiver<HostCommand>,
     is_public: &mut bool,
+    public_password: &mut Option<String>,
 ) -> io::Result<RegisterOutcome> {
     let mut backoff = config.register_retry_initial;
     let mut send_buf = [0u8; MAX_TUNNEL_DATAGRAM_LEN];
@@ -996,7 +1199,7 @@ async fn register_with_backoff(
     let mut attempt: u32 = 0;
 
     loop {
-        if drain_pending_commands(cmd_rx, is_public) {
+        if drain_pending_commands(cmd_rx, is_public, public_password) {
             return Ok(RegisterOutcome::Shutdown);
         }
 
@@ -1024,8 +1227,12 @@ async fn register_with_backoff(
                 biased;
                 cmd = cmd_rx.recv() => {
                     match cmd {
-                        Some(HostCommand::SetPublic(val)) => *is_public = val,
-                        Some(HostCommand::Shutdown) | None => return Ok(RegisterOutcome::Shutdown),
+                        Some(cmd) => {
+                            if apply_pre_session_command(cmd, is_public, public_password) {
+                                return Ok(RegisterOutcome::Shutdown);
+                            }
+                        }
+                        None => return Ok(RegisterOutcome::Shutdown),
                     }
                 }
                 _ = &mut sleep => {
@@ -1065,10 +1272,12 @@ async fn register_with_backoff(
                                             biased;
                                             cmd = cmd_rx.recv() => {
                                                 match cmd {
-                                                    Some(HostCommand::SetPublic(val)) => *is_public = val,
-                                                    Some(HostCommand::Shutdown) | None => {
-                                                        return Ok(RegisterOutcome::Shutdown);
+                                                    Some(cmd) => {
+                                                        if apply_pre_session_command(cmd, is_public, public_password) {
+                                                            return Ok(RegisterOutcome::Shutdown);
+                                                        }
                                                     }
+                                                    None => return Ok(RegisterOutcome::Shutdown),
                                                 }
                                             }
                                             _ = &mut wait_sleep => break,
@@ -1104,6 +1313,49 @@ struct PeerSocketHandle {
     join_handle: JoinHandle<()>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MetaControlState {
+    is_public: bool,
+    public_password: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PublishedMetaDigest {
+    server_guid: [u8; 16],
+    world_name: String,
+    host_name: String,
+    players: u8,
+    max_players: u8,
+    flags: u8,
+    game_version: String,
+    game_mode: u8,
+    public_password: Option<String>,
+}
+
+impl PublishedMetaDigest {
+    fn from_info(info: &ServerInfo, public_password: Option<String>) -> Self {
+        Self {
+            server_guid: info.server_guid,
+            world_name: info.instance_name.clone(),
+            host_name: info.host_name.clone(),
+            players: info.current_players,
+            max_players: info.max_players,
+            flags: info.flags,
+            game_version: info.game_version.clone(),
+            game_mode: info.game_mode,
+            public_password,
+        }
+    }
+}
+
+enum WorldMonitorEvent {
+    Updated {
+        info: ServerInfo,
+        clear_public_password: bool,
+    },
+    WorldClosed,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_active_session(
     relay_sock: &Arc<UdpSocket>,
@@ -1115,6 +1367,7 @@ async fn run_active_session(
     config: &HostConfig,
     cmd_rx: &mut mpsc::UnboundedReceiver<HostCommand>,
     is_public: &mut bool,
+    public_password: &mut Option<String>,
     server_info: &mut Option<ServerInfo>,
     session_info: &mut HostSessionInfo,
     mut active_info: ActiveSessionInfo,
@@ -1125,8 +1378,11 @@ async fn run_active_session(
     let emit_logs = config.emit_console_logs;
     let mut peers: HashMap<u16, PeerSocketHandle> = HashMap::new();
 
-    let (public_tx, public_rx) = watch::channel(*is_public);
-    let (world_update_tx, mut world_update_rx) = mpsc::unbounded_channel();
+    let (meta_ctrl_tx, meta_ctrl_rx) = watch::channel(MetaControlState {
+        is_public: *is_public,
+        public_password: public_password.clone(),
+    });
+    let (world_event_tx, mut world_event_rx) = mpsc::unbounded_channel();
     let (meta_stop_tx, meta_handle) = spawn_world_meta_task(
         Arc::clone(relay_sock),
         relay_addr,
@@ -1134,11 +1390,14 @@ async fn run_active_session(
         tunnel_id,
         token,
         initial_raw_scsi,
-        public_rx,
-        world_update_tx,
+        meta_ctrl_rx,
+        world_event_tx,
+        config.world_probe_interval,
+        config.world_close_fail_threshold,
         config.meta_refresh_interval,
         config.meta_probe_timeout,
         config.meta_fail_threshold,
+        config.no_wait,
         emit_logs,
     );
 
@@ -1170,9 +1429,41 @@ async fn run_active_session(
                     Some(HostCommand::SetPublic(new_public)) => {
                         if *is_public != new_public {
                             *is_public = new_public;
-                            let _ = public_tx.send(new_public);
+                            if !new_public {
+                                *public_password = None;
+                            }
+                            let _ = meta_ctrl_tx.send(MetaControlState {
+                                is_public: *is_public,
+                                public_password: public_password.clone(),
+                            });
                             active_info.is_public = new_public;
+                            active_info.public_password = public_password.clone();
                             session_info.public_listing = new_public;
+                            session_info.public_password = public_password.clone();
+                            publish_status(status_tx, HostStatus::Active(active_info.clone()));
+                            if let Some(tx) = session_tx {
+                                let _ = tx.send(Some(session_info.clone()));
+                            }
+                        }
+                    }
+                    Some(HostCommand::SetPublicPassword(raw_pw)) => {
+                        let allows_password = *is_public
+                            && server_info
+                                .as_ref()
+                                .map_or(config.no_wait, ServerInfo::password_required);
+                        let next_pw = if allows_password {
+                            raw_pw.as_deref().and_then(sanitize_public_password)
+                        } else {
+                            None
+                        };
+                        if *public_password != next_pw {
+                            *public_password = next_pw;
+                            let _ = meta_ctrl_tx.send(MetaControlState {
+                                is_public: *is_public,
+                                public_password: public_password.clone(),
+                            });
+                            active_info.public_password = public_password.clone();
+                            session_info.public_password = public_password.clone();
                             publish_status(status_tx, HostStatus::Active(active_info.clone()));
                             if let Some(tx) = session_tx {
                                 let _ = tx.send(Some(session_info.clone()));
@@ -1181,12 +1472,33 @@ async fn run_active_session(
                     }
                 }
             }
-            maybe_world = world_update_rx.recv() => {
-                if let Some(updated_world) = maybe_world {
-                    active_info.apply_server_info(&updated_world);
-                    *server_info = Some(updated_world.clone());
-                    session_info.server_info = Some(updated_world);
-                    publish_status(status_tx, HostStatus::Active(active_info.clone()));
+            maybe_event = world_event_rx.recv() => {
+                match maybe_event {
+                    Some(WorldMonitorEvent::Updated {
+                        info: updated_world,
+                        clear_public_password,
+                    }) => {
+                        active_info.apply_server_info(&updated_world);
+                        *server_info = Some(updated_world.clone());
+                        session_info.server_info = Some(updated_world);
+                        if clear_public_password && public_password.is_some() {
+                            *public_password = None;
+                            active_info.public_password = None;
+                            session_info.public_password = None;
+                            let _ = meta_ctrl_tx.send(MetaControlState {
+                                is_public: *is_public,
+                                public_password: None,
+                            });
+                            if let Some(tx) = session_tx {
+                                let _ = tx.send(Some(session_info.clone()));
+                            }
+                        }
+                        publish_status(status_tx, HostStatus::Active(active_info.clone()));
+                    }
+                    Some(WorldMonitorEvent::WorldClosed) => {
+                        break SessionOutcome::WorldClosed;
+                    }
+                    None => {}
                 }
             }
             _ = keepalive_tick.tick() => {
@@ -1388,6 +1700,20 @@ async fn run_active_session(
     Ok(outcome)
 }
 
+fn effective_meta_password(
+    control: &MetaControlState,
+    info: Option<&ServerInfo>,
+) -> Option<String> {
+    if !control.is_public {
+        return None;
+    }
+    let requires_pw = info.is_some_and(ServerInfo::password_required);
+    if !requires_pw {
+        return None;
+    }
+    control.public_password.clone()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_world_meta_task(
     relay_sock: Arc<UdpSocket>,
@@ -1396,54 +1722,79 @@ fn spawn_world_meta_task(
     tunnel_id: u32,
     token: u64,
     initial_raw_scsi: Option<Vec<u8>>,
-    mut public_rx: watch::Receiver<bool>,
-    world_update_tx: mpsc::UnboundedSender<ServerInfo>,
-    refresh_interval: Duration,
+    mut control_rx: watch::Receiver<MetaControlState>,
+    world_event_tx: mpsc::UnboundedSender<WorldMonitorEvent>,
+    world_probe_interval: Duration,
+    world_close_fail_threshold: u32,
+    meta_refresh_interval: Duration,
     probe_timeout: Duration,
-    fail_threshold: u32,
+    meta_fail_threshold: u32,
+    no_wait: bool,
     emit_logs: bool,
 ) -> (watch::Sender<bool>, JoinHandle<()>) {
     let (stop_tx, mut stop_rx) = watch::channel(false);
 
     let handle = tokio::spawn(async move {
         let mut send_buf = [0u8; MAX_TUNNEL_DATAGRAM_LEN];
-        let mut desired_public = *public_rx.borrow();
+        let mut control = control_rx.borrow().clone();
         let mut is_published = false;
         let mut consecutive_failures: u32 = 0;
+        let mut last_meta_sent_at: Option<Instant> = None;
+        let mut last_published_digest: Option<PublishedMetaDigest> = None;
+
+        let (mut last_server_info, mut last_raw_scsi) = match initial_raw_scsi {
+            Some(raw) if raw.len() <= MAX_ROOM_META_SCSI_LEN => match parse_scsi(&raw) {
+                Ok(info) => (Some(info), Some(raw)),
+                Err(_) => (None, None),
+            },
+            _ => (None, None),
+        };
 
         // If started in public mode, publish immediately using initial SCSI or a fresh probe.
-        if desired_public {
-            let first_scsi = match initial_raw_scsi {
-                Some(raw) if raw.len() <= MAX_ROOM_META_SCSI_LEN && parse_scsi(&raw).is_ok() => {
-                    Some(raw)
-                }
-                _ => match probe_single_local_scsi(local_target, probe_timeout, &mut stop_rx).await
+        if control.is_public {
+            if last_raw_scsi.is_none() {
+                if let Some((info, raw)) =
+                    probe_single_local_scsi(local_target, probe_timeout, &mut stop_rx).await
                 {
-                    Some((info, raw)) => {
-                        let _ = world_update_tx.send(info);
-                        Some(raw)
+                    let clear_pw = !info.password_required();
+                    if clear_pw {
+                        control.public_password = None;
                     }
-                    None => None,
-                },
-            };
+                    let _ = world_event_tx.send(WorldMonitorEvent::Updated {
+                        info: info.clone(),
+                        clear_public_password: clear_pw,
+                    });
+                    last_server_info = Some(info);
+                    last_raw_scsi = Some(raw);
+                }
+            }
 
-            if let Some(raw_scsi) = first_scsi {
+            if let (Some(ref info), Some(ref raw_scsi)) = (&last_server_info, &last_raw_scsi) {
+                let pw = effective_meta_password(&control, Some(info));
                 send_room_meta(
                     &relay_sock,
                     relay_addr,
                     tunnel_id,
                     token,
                     true,
-                    &raw_scsi,
+                    raw_scsi,
+                    pw.clone(),
                     &mut send_buf,
                     emit_logs,
                 )
                 .await;
                 is_published = true;
+                last_meta_sent_at = Some(Instant::now());
+                last_published_digest = Some(PublishedMetaDigest::from_info(info, pw));
             }
         }
 
-        let mut tick = tokio::time::interval(refresh_interval);
+        let probe_period = if no_wait {
+            meta_refresh_interval
+        } else {
+            world_probe_interval
+        };
+        let mut tick = tokio::time::interval(probe_period);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         tick.tick().await;
 
@@ -1459,21 +1810,57 @@ fn spawn_world_meta_task(
                         break;
                     }
                 }
-                pub_changed = public_rx.changed() => {
-                    if pub_changed.is_err() {
+                ctrl_changed = control_rx.changed() => {
+                    if ctrl_changed.is_err() {
                         break;
                     }
-                    let next_public = *public_rx.borrow();
-                    if next_public == desired_public {
+                    let next_control = control_rx.borrow().clone();
+                    if next_control == control {
                         continue;
                     }
-                    desired_public = next_public;
-                    if desired_public {
-                        if let Some((info, raw_scsi)) =
-                            probe_single_local_scsi(local_target, probe_timeout, &mut stop_rx).await
-                        {
+                    let was_public = control.is_public;
+                    control = next_control;
+
+                    if !control.is_public {
+                        if was_public || is_published {
+                            send_room_meta(
+                                &relay_sock,
+                                relay_addr,
+                                tunnel_id,
+                                token,
+                                false,
+                                &[],
+                                None,
+                                &mut send_buf,
+                                emit_logs,
+                            )
+                            .await;
+                            is_published = false;
+                            last_meta_sent_at = None;
+                            last_published_digest = None;
+                            if emit_logs {
+                                println!("[host] sala retirada del directorio publico.");
+                            }
+                        }
+                    } else {
+                        // Public mode enabled or public password updated: push RoomMeta immediately.
+                        let fresh =
+                            probe_single_local_scsi(local_target, probe_timeout, &mut stop_rx)
+                                .await;
+                        if let Some((info, raw_scsi)) = fresh {
                             consecutive_failures = 0;
-                            let _ = world_update_tx.send(info);
+                            let guid_changed = last_server_info
+                                .as_ref()
+                                .is_some_and(|prev| prev.server_guid != info.server_guid);
+                            let clear_pw = guid_changed || !info.password_required();
+                            if clear_pw {
+                                control.public_password = None;
+                            }
+                            let _ = world_event_tx.send(WorldMonitorEvent::Updated {
+                                info: info.clone(),
+                                clear_public_password: clear_pw,
+                            });
+                            let pw = effective_meta_password(&control, Some(&info));
                             send_room_meta(
                                 &relay_sock,
                                 relay_addr,
@@ -1481,31 +1868,38 @@ fn spawn_world_meta_task(
                                 token,
                                 true,
                                 &raw_scsi,
+                                pw.clone(),
                                 &mut send_buf,
                                 emit_logs,
                             )
                             .await;
                             is_published = true;
-                            if emit_logs {
+                            last_meta_sent_at = Some(Instant::now());
+                            last_published_digest = Some(PublishedMetaDigest::from_info(&info, pw));
+                            last_server_info = Some(info);
+                            last_raw_scsi = Some(raw_scsi);
+                            if !was_public && emit_logs {
                                 println!("[host] sala publicada en el directorio publico.");
                             }
-                        }
-                    } else {
-                        consecutive_failures = 0;
-                        send_room_meta(
-                            &relay_sock,
-                            relay_addr,
-                            tunnel_id,
-                            token,
-                            false,
-                            &[],
-                            &mut send_buf,
-                            emit_logs,
-                        )
-                        .await;
-                        is_published = false;
-                        if emit_logs {
-                            println!("[host] sala retirada del directorio publico.");
+                        } else if let (Some(ref info), Some(ref raw_scsi)) =
+                            (&last_server_info, &last_raw_scsi)
+                        {
+                            let pw = effective_meta_password(&control, Some(info));
+                            send_room_meta(
+                                &relay_sock,
+                                relay_addr,
+                                tunnel_id,
+                                token,
+                                true,
+                                raw_scsi,
+                                pw.clone(),
+                                &mut send_buf,
+                                emit_logs,
+                            )
+                            .await;
+                            is_published = true;
+                            last_meta_sent_at = Some(Instant::now());
+                            last_published_digest = Some(PublishedMetaDigest::from_info(info, pw));
                         }
                     }
                 }
@@ -1518,32 +1912,63 @@ fn spawn_world_meta_task(
                         probe_single_local_scsi(local_target, probe_timeout, &mut stop_rx).await
                     {
                         consecutive_failures = 0;
-                        let _ = world_update_tx.send(info);
+                        let guid_changed = last_server_info
+                            .as_ref()
+                            .is_some_and(|prev| prev.server_guid != info.server_guid);
+                        let clear_pw = guid_changed || !info.password_required();
+                        if clear_pw {
+                            control.public_password = None;
+                        }
+                        let _ = world_event_tx.send(WorldMonitorEvent::Updated {
+                            info: info.clone(),
+                            clear_public_password: clear_pw,
+                        });
 
-                        if desired_public {
-                            send_room_meta(
-                                &relay_sock,
-                                relay_addr,
-                                tunnel_id,
-                                token,
-                                true,
-                                &raw_scsi,
-                                &mut send_buf,
-                                emit_logs,
-                            )
-                            .await;
-                            if !is_published {
-                                is_published = true;
-                                if emit_logs {
-                                    println!(
-                                        "[host] sala publicada nuevamente en el directorio publico."
-                                    );
+                        if control.is_public {
+                            let pw = effective_meta_password(&control, Some(&info));
+                            let digest = PublishedMetaDigest::from_info(&info, pw.clone());
+                            let ttl_due = last_meta_sent_at
+                                .is_none_or(|sent| sent.elapsed() >= meta_refresh_interval);
+                            let changed = last_published_digest.as_ref() != Some(&digest);
+
+                            if !is_published || changed || ttl_due {
+                                send_room_meta(
+                                    &relay_sock,
+                                    relay_addr,
+                                    tunnel_id,
+                                    token,
+                                    true,
+                                    &raw_scsi,
+                                    pw,
+                                    &mut send_buf,
+                                    emit_logs,
+                                )
+                                .await;
+                                last_meta_sent_at = Some(Instant::now());
+                                last_published_digest = Some(digest);
+                                if !is_published {
+                                    is_published = true;
+                                    if emit_logs {
+                                        println!(
+                                            "[host] sala publicada nuevamente en el directorio publico."
+                                        );
+                                    }
                                 }
                             }
                         }
+
+                        last_server_info = Some(info);
+                        last_raw_scsi = Some(raw_scsi);
                     } else if !*stop_rx.borrow() {
                         consecutive_failures = consecutive_failures.saturating_add(1);
-                        if desired_public && consecutive_failures >= fail_threshold && is_published
+                        if !no_wait {
+                            if consecutive_failures >= world_close_fail_threshold {
+                                let _ = world_event_tx.send(WorldMonitorEvent::WorldClosed);
+                                break;
+                            }
+                        } else if control.is_public
+                            && consecutive_failures >= meta_fail_threshold
+                            && is_published
                         {
                             send_room_meta(
                                 &relay_sock,
@@ -1552,11 +1977,14 @@ fn spawn_world_meta_task(
                                 token,
                                 false,
                                 &[],
+                                None,
                                 &mut send_buf,
                                 emit_logs,
                             )
                             .await;
                             is_published = false;
+                            last_meta_sent_at = None;
+                            last_published_digest = None;
                             if emit_logs {
                                 println!(
                                     "[host] aviso: mundo local sin respuesta tras {consecutive_failures} sondeos; sala retirada temporalmente del directorio publico."
@@ -1594,6 +2022,7 @@ async fn send_room_meta(
     token: u64,
     is_public: bool,
     raw_scsi: &[u8],
+    public_password: Option<String>,
     send_buf: &mut [u8; MAX_TUNNEL_DATAGRAM_LEN],
     emit_logs: bool,
 ) {
@@ -1602,6 +2031,7 @@ async fn send_room_meta(
         token,
         is_public,
         raw_scsi,
+        public_password,
     };
     if let Ok(n) = msg.encode(send_buf) {
         if let Err(err) = relay_sock.send_to(&send_buf[..n], relay_addr).await {
@@ -1828,7 +2258,11 @@ fn print_tunnel_banner(info: &HostSessionInfo, copied_to_clipboard: bool) {
         println!(
             "  Contrasena   : {}",
             if world.password_required() {
-                "Si"
+                if info.public_listing && info.public_password.is_some() {
+                    "Si (compartida en la lista publica)"
+                } else {
+                    "Si"
+                }
             } else {
                 "No"
             }
@@ -1940,6 +2374,41 @@ mod tests {
             .map(String::from)
             .collect();
         assert!(parse_args_with_env(&bad_nowait, None).is_err());
+
+        // --public-password is only active when --public is set (privacy by default)
+        let args_pub_pw: Vec<String> = [
+            "--relay",
+            "127.0.0.1:40199",
+            "--public",
+            "--public-password",
+            "  1234  ",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let opts_pub_pw = parse_args_with_all_envs(&args_pub_pw, None, None, None).unwrap();
+        assert!(opts_pub_pw.config.public_listing);
+        assert_eq!(opts_pub_pw.config.public_password.as_deref(), Some("1234"));
+
+        let args_priv_pw: Vec<String> = ["--relay", "127.0.0.1:40199", "--public-password=secret"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let opts_priv_pw = parse_args_with_all_envs(&args_priv_pw, None, None, None).unwrap();
+        assert!(!opts_priv_pw.config.public_listing);
+        assert_eq!(opts_priv_pw.config.public_password, None);
+
+        let opts_env_pw = parse_args_with_all_envs(&[], None, Some("1"), Some("envpass")).unwrap();
+        assert!(opts_env_pw.config.public_listing);
+        assert_eq!(
+            opts_env_pw.config.public_password.as_deref(),
+            Some("envpass")
+        );
+
+        let opts_env_pw_private =
+            parse_args_with_all_envs(&[], None, Some("0"), Some("envpass")).unwrap();
+        assert!(!opts_env_pw_private.config.public_listing);
+        assert_eq!(opts_env_pw_private.config.public_password, None);
 
         // --local-port 0 must fail
         let bad_port: Vec<String> = ["--relay", "127.0.0.1:40199", "--local-port", "0"]

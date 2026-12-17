@@ -23,7 +23,7 @@
 //! - `RegisterReject (6)` : `[reason: u8]` (total 17 B)
 //! - `KeepAliveAck (7)`   : `[timestamp_ms: u64 BE]` (total 24 B)
 //! - `Unregister (8)`     : empty body (total 16 B)
-//! - `RoomMeta (9)`       : `[is_public: u8 (0|1)][raw SCSI payload (<= 512 B)...]` (17 B framing + payload)
+//! - `RoomMeta (9)`       : `[is_public: u8 (0|1)][raw SCSI payload (<= 512 B)...][[pw_len: u8][pw utf8 (<= 48 B)]]` (optional trailing password)
 //!
 //! # MTU Budget
 //!
@@ -62,6 +62,8 @@ pub const PEER_EXPIRED_LEN: usize = HEADER_LEN + 2;
 pub const ROOM_META_HEADER_LEN: usize = HEADER_LEN + 1;
 /// Hard upper bound on `raw_scsi` bytes inside `RoomMeta` (`<= 512 B`).
 pub const MAX_ROOM_META_SCSI_LEN: usize = SCSI_MAX_BLOCK_LEN;
+/// Hard upper bound on UTF-8 bytes for an optional shared public room password in `RoomMeta`.
+pub const MAX_PUBLIC_PASSWORD_BYTES: usize = 48;
 
 /// Maximum encapsulated payload size that stays within IPv6 minimum MTU (1280 B) without fragmentation:
 /// `1280 - 40 (IPv6) - 8 (UDP) - 18 (Data header) = 1214 B`.
@@ -108,8 +110,40 @@ const _: () = {
     assert!(MTU_SAFE_PAYLOAD_LEN <= MAX_GAME_DATAGRAM_LEN);
     assert!(MAX_GAME_DATAGRAM_LEN <= MAX_DATA_PAYLOAD_LEN);
     assert!(MAX_ROOM_META_SCSI_LEN == 512);
-    assert!(ROOM_META_HEADER_LEN + MAX_ROOM_META_SCSI_LEN <= MAX_TUNNEL_DATAGRAM_LEN);
+    assert!(MAX_PUBLIC_PASSWORD_BYTES <= u8::MAX as usize);
+    assert!(
+        ROOM_META_HEADER_LEN + MAX_ROOM_META_SCSI_LEN + 1 + MAX_PUBLIC_PASSWORD_BYTES
+            <= MAX_TUNNEL_DATAGRAM_LEN
+    );
 };
+
+/// Sanitizes an optional public room password: strips control characters (`< 0x20`, `0x7F`, and
+/// Unicode control characters), trims outer whitespace, and limits the result to at most
+/// [`MAX_PUBLIC_PASSWORD_BYTES`] UTF-8 bytes without splitting multi-byte characters.
+///
+/// Returns `None` if nothing remains after sanitization.
+pub fn sanitize_public_password(input: &str) -> Option<String> {
+    let cleaned: String = input.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let mut out = String::with_capacity(trimmed.len().min(MAX_PUBLIC_PASSWORD_BYTES));
+    for ch in trimmed.chars() {
+        if out.len() + ch.len_utf8() > MAX_PUBLIC_PASSWORD_BYTES {
+            break;
+        }
+        out.push(ch);
+    }
+
+    let final_trimmed = out.trim_end();
+    if final_trimmed.is_empty() {
+        None
+    } else {
+        Some(final_trimmed.to_owned())
+    }
+}
 
 /// Tunnel message type discriminator byte (header offset 3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,10 +179,10 @@ impl TryFrom<u8> for MsgType {
     }
 }
 
-/// Zero-allocation representation of a UDP-over-UDP tunnel packet.
+/// Representation of a UDP-over-UDP tunnel packet.
 ///
-/// `Data` borrows its raw UDP payload slice directly from the receive buffer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// `Data` and `RoomMeta::raw_scsi` borrow their payload slices directly from the receive buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TunnelMessage<'a> {
     /// Sent by the host agent to open a new public UDP relay endpoint.
     Register {
@@ -196,13 +230,15 @@ pub enum TunnelMessage<'a> {
         token: u64,
         is_public: bool,
         raw_scsi: &'a [u8],
+        /// Optional shared password for public listings (`None` when private or omitted).
+        public_password: Option<String>,
     },
 }
 
 impl<'a> TunnelMessage<'a> {
     /// Returns the exact wire size in bytes required to encode this message.
     #[inline]
-    pub const fn encoded_len(&self) -> usize {
+    pub fn encoded_len(&self) -> usize {
         match self {
             Self::Register { .. } => REGISTER_LEN,
             Self::RegisterAck { .. } => REGISTER_ACK_LEN,
@@ -212,7 +248,17 @@ impl<'a> TunnelMessage<'a> {
             Self::Unregister { .. } => UNREGISTER_LEN,
             Self::Data { payload, .. } => DATA_HEADER_LEN + payload.len(),
             Self::PeerExpired { .. } => PEER_EXPIRED_LEN,
-            Self::RoomMeta { raw_scsi, .. } => ROOM_META_HEADER_LEN + raw_scsi.len(),
+            Self::RoomMeta {
+                is_public,
+                raw_scsi,
+                public_password,
+                ..
+            } => {
+                let pw_extra =
+                    effective_public_password(*is_public, raw_scsi, public_password.as_deref())
+                        .map_or(0, |pw| 1 + pw.len());
+                ROOM_META_HEADER_LEN + raw_scsi.len() + pw_extra
+            }
         }
     }
 
@@ -255,6 +301,17 @@ impl<'a> TunnelMessage<'a> {
     }
 }
 
+fn effective_public_password(
+    is_public: bool,
+    raw_scsi: &[u8],
+    public_password: Option<&str>,
+) -> Option<String> {
+    if !is_public || raw_scsi.is_empty() {
+        return None;
+    }
+    public_password.and_then(sanitize_public_password)
+}
+
 fn validate_payload_bounds(msg: &TunnelMessage<'_>) -> Result<(), TunnelError> {
     match msg {
         TunnelMessage::Data { payload, .. } if payload.len() > MAX_DATA_PAYLOAD_LEN => {
@@ -285,7 +342,7 @@ pub fn encode(msg: &TunnelMessage<'_>, buf: &mut [u8]) -> Result<usize, TunnelEr
         });
     }
 
-    let (tunnel_id, token) = match *msg {
+    let (tunnel_id, token) = match msg {
         TunnelMessage::Register { .. } | TunnelMessage::RegisterReject { .. } => (0, 0),
         TunnelMessage::RegisterAck {
             tunnel_id, token, ..
@@ -305,7 +362,7 @@ pub fn encode(msg: &TunnelMessage<'_>, buf: &mut [u8]) -> Result<usize, TunnelEr
         }
         | TunnelMessage::RoomMeta {
             tunnel_id, token, ..
-        } => (tunnel_id, token),
+        } => (*tunnel_id, *token),
     };
 
     buf[0..2].copy_from_slice(&MAGIC);
@@ -314,7 +371,7 @@ pub fn encode(msg: &TunnelMessage<'_>, buf: &mut [u8]) -> Result<usize, TunnelEr
     buf[4..8].copy_from_slice(&tunnel_id.to_be_bytes());
     buf[8..16].copy_from_slice(&token.to_be_bytes());
 
-    match *msg {
+    match msg {
         TunnelMessage::Register { requested_port } => {
             buf[16..18].copy_from_slice(&requested_port.to_be_bytes());
         }
@@ -322,7 +379,7 @@ pub fn encode(msg: &TunnelMessage<'_>, buf: &mut [u8]) -> Result<usize, TunnelEr
             buf[16..18].copy_from_slice(&public_port.to_be_bytes());
         }
         TunnelMessage::RegisterReject { reason } => {
-            buf[16] = reason;
+            buf[16] = *reason;
         }
         TunnelMessage::KeepAlive { timestamp_ms, .. }
         | TunnelMessage::KeepAliveAck { timestamp_ms, .. } => {
@@ -341,11 +398,19 @@ pub fn encode(msg: &TunnelMessage<'_>, buf: &mut [u8]) -> Result<usize, TunnelEr
         TunnelMessage::RoomMeta {
             is_public,
             raw_scsi,
+            public_password,
             ..
         } => {
-            buf[16] = u8::from(is_public);
-            buf[ROOM_META_HEADER_LEN..ROOM_META_HEADER_LEN + raw_scsi.len()]
-                .copy_from_slice(raw_scsi);
+            buf[16] = u8::from(*is_public);
+            let scsi_end = ROOM_META_HEADER_LEN + raw_scsi.len();
+            buf[ROOM_META_HEADER_LEN..scsi_end].copy_from_slice(raw_scsi);
+            if let Some(pw) =
+                effective_public_password(*is_public, raw_scsi, public_password.as_deref())
+            {
+                let pw_bytes = pw.as_bytes();
+                buf[scsi_end] = pw_bytes.len() as u8;
+                buf[scsi_end + 1..scsi_end + 1 + pw_bytes.len()].copy_from_slice(pw_bytes);
+            }
         }
     }
 
@@ -465,21 +530,94 @@ pub fn decode(buf: &[u8]) -> Result<TunnelMessage<'_>, TunnelError> {
                 1 => true,
                 other => return Err(TunnelError::InvalidFlag(other)),
             };
-            let raw_scsi = &buf[ROOM_META_HEADER_LEN..];
-            if raw_scsi.len() > MAX_ROOM_META_SCSI_LEN {
-                return Err(TunnelError::PayloadTooLarge {
-                    actual: raw_scsi.len(),
-                    max: MAX_ROOM_META_SCSI_LEN,
+            let body = &buf[ROOM_META_HEADER_LEN..];
+            if body.is_empty() {
+                return Ok(TunnelMessage::RoomMeta {
+                    tunnel_id,
+                    token,
+                    is_public,
+                    raw_scsi: body,
+                    public_password: None,
                 });
             }
-            Ok(TunnelMessage::RoomMeta {
-                tunnel_id,
-                token,
-                is_public,
-                raw_scsi,
-            })
+
+            match crate::sc25::scsi_prefix_len(body) {
+                Ok(scsi_len) => {
+                    if scsi_len > MAX_ROOM_META_SCSI_LEN {
+                        return Err(TunnelError::PayloadTooLarge {
+                            actual: scsi_len,
+                            max: MAX_ROOM_META_SCSI_LEN,
+                        });
+                    }
+                    let raw_scsi = &body[..scsi_len];
+                    let tail = &body[scsi_len..];
+                    let public_password = decode_optional_public_password(
+                        tail,
+                        ROOM_META_HEADER_LEN + scsi_len,
+                        buf.len(),
+                    )?;
+                    Ok(TunnelMessage::RoomMeta {
+                        tunnel_id,
+                        token,
+                        is_public,
+                        raw_scsi,
+                        public_password: if is_public { public_password } else { None },
+                    })
+                }
+                Err(_) => {
+                    if body.len() > MAX_ROOM_META_SCSI_LEN {
+                        return Err(TunnelError::PayloadTooLarge {
+                            actual: body.len(),
+                            max: MAX_ROOM_META_SCSI_LEN,
+                        });
+                    }
+                    Ok(TunnelMessage::RoomMeta {
+                        tunnel_id,
+                        token,
+                        is_public,
+                        raw_scsi: body,
+                        public_password: None,
+                    })
+                }
+            }
         }
     }
+}
+
+fn decode_optional_public_password(
+    tail: &[u8],
+    prefix_len: usize,
+    total_len: usize,
+) -> Result<Option<String>, TunnelError> {
+    if tail.is_empty() {
+        return Ok(None);
+    }
+    let pw_len = usize::from(tail[0]);
+    if pw_len > MAX_PUBLIC_PASSWORD_BYTES {
+        return Err(TunnelError::PayloadTooLarge {
+            actual: pw_len,
+            max: MAX_PUBLIC_PASSWORD_BYTES,
+        });
+    }
+    let expected_tail = 1 + pw_len;
+    if tail.len() < expected_tail {
+        return Err(TunnelError::Truncated {
+            expected: prefix_len + expected_tail,
+            available: total_len,
+        });
+    }
+    if tail.len() > expected_tail {
+        return Err(TunnelError::TrailingBytes {
+            expected: prefix_len + expected_tail,
+            actual: total_len,
+        });
+    }
+    if pw_len == 0 {
+        return Ok(None);
+    }
+    let raw_pw =
+        core::str::from_utf8(&tail[1..1 + pw_len]).map_err(|_| TunnelError::InvalidUtf8)?;
+    Ok(sanitize_public_password(raw_pw))
 }
 
 fn check_exact_len(actual: usize, expected: usize) -> Result<(), TunnelError> {
@@ -555,12 +693,14 @@ mod tests {
                 token: 0x1122_3344_5566_7788,
                 is_public: true,
                 raw_scsi: &scdq,
+                public_password: None,
             },
             TunnelMessage::RoomMeta {
                 tunnel_id: 7,
                 token: 0x1122_3344_5566_7788,
                 is_public: false,
                 raw_scsi: &[],
+                public_password: None,
             },
         ];
 
@@ -803,6 +943,7 @@ mod tests {
             token: 0xDEAD_BEEF_CAFE_BABE,
             is_public: true,
             raw_scsi: &exact_max,
+            public_password: None,
         };
         let written = encode(&msg, &mut wire).unwrap();
         assert_eq!(written, ROOM_META_HEADER_LEN + MAX_ROOM_META_SCSI_LEN);
@@ -832,6 +973,7 @@ mod tests {
                     token: 2,
                     is_public: true,
                     raw_scsi: &oversized,
+                    public_password: None,
                 },
                 &mut big_buf
             ),
@@ -852,5 +994,162 @@ mod tests {
                 max: MAX_ROOM_META_SCSI_LEN,
             })
         );
+    }
+
+    #[test]
+    fn room_meta_public_password_roundtrip_legacy_compat_and_sanitization() {
+        use crate::sc25::{
+            encode_scsi, ServerInfo, FLAG_PASSWORD_REQUIRED, PROTOCOL_VERSION as SC25_PROTO,
+        };
+
+        let sample_info = ServerInfo {
+            echo_time: 123.5,
+            protocol: SC25_PROTO,
+            game_version: "2.5.42.0".to_owned(),
+            instance_name: "MundoPublico".to_owned(),
+            server_guid: [0x11; 16],
+            motd: "Hola".to_owned(),
+            host_name: "Anfitrion".to_owned(),
+            game_mode: 2,
+            current_players: 1,
+            max_players: 8,
+            flags: FLAG_PASSWORD_REQUIRED,
+            connect_nonce: [0x22; 16],
+        };
+        let mut scsi = Vec::new();
+        encode_scsi(&sample_info, &mut scsi).unwrap();
+
+        let mut wire = [0u8; 1024];
+
+        // 1. Roundtrip with Some("1234")
+        let with_pw = TunnelMessage::RoomMeta {
+            tunnel_id: 0xAA00_BB11,
+            token: 0x0102_0304_0506_0708,
+            is_public: true,
+            raw_scsi: &scsi,
+            public_password: Some("1234".to_owned()),
+        };
+        let n_pw = encode(&with_pw, &mut wire).unwrap();
+        assert_eq!(n_pw, ROOM_META_HEADER_LEN + scsi.len() + 1 + 4);
+        assert_eq!(decode(&wire[..n_pw]).unwrap(), with_pw);
+
+        // 2. Roundtrip with None -> identical to v0.2.0 wire layout (no trailing byte)
+        let without_pw = TunnelMessage::RoomMeta {
+            tunnel_id: 0xAA00_BB11,
+            token: 0x0102_0304_0506_0708,
+            is_public: true,
+            raw_scsi: &scsi,
+            public_password: None,
+        };
+        let n_legacy = encode(&without_pw, &mut wire).unwrap();
+        assert_eq!(n_legacy, ROOM_META_HEADER_LEN + scsi.len());
+        let legacy_wire = wire[..n_legacy].to_vec();
+        assert_eq!(decode(&legacy_wire).unwrap(), without_pw);
+
+        // 3. Explicit v0.2.0 payload with trailing length 0 also decodes as None
+        let mut with_zero_len = legacy_wire.clone();
+        with_zero_len.push(0);
+        assert_eq!(decode(&with_zero_len).unwrap(), without_pw);
+
+        // 4. Control characters, outer whitespace, and oversized passwords are sanitized on encode
+        let dirty_pw = format!("  \x00ab\x1F\x7F{}  ", "x".repeat(60));
+        let dirty_msg = TunnelMessage::RoomMeta {
+            tunnel_id: 7,
+            token: 9,
+            is_public: true,
+            raw_scsi: &scsi,
+            public_password: Some(dirty_pw),
+        };
+        let n_dirty = encode(&dirty_msg, &mut wire).unwrap();
+        let decoded_dirty = decode(&wire[..n_dirty]).unwrap();
+        let expected_clean = format!("ab{}", "x".repeat(MAX_PUBLIC_PASSWORD_BYTES - 2));
+        assert_eq!(
+            decoded_dirty,
+            TunnelMessage::RoomMeta {
+                tunnel_id: 7,
+                token: 9,
+                is_public: true,
+                raw_scsi: &scsi,
+                public_password: Some(expected_clean),
+            }
+        );
+
+        // 5. Only control chars/whitespace encodes as None (no password written)
+        let empty_after_clean = TunnelMessage::RoomMeta {
+            tunnel_id: 7,
+            token: 9,
+            is_public: true,
+            raw_scsi: &scsi,
+            public_password: Some("  \r\n\t\x00\x7F  ".to_owned()),
+        };
+        let n_empty = encode(&empty_after_clean, &mut wire).unwrap();
+        assert_eq!(n_empty, ROOM_META_HEADER_LEN + scsi.len());
+        assert_eq!(
+            decode(&wire[..n_empty]).unwrap(),
+            TunnelMessage::RoomMeta {
+                tunnel_id: 7,
+                token: 9,
+                is_public: true,
+                raw_scsi: &scsi,
+                public_password: None,
+            }
+        );
+
+        // 6. Wire password length > MAX_PUBLIC_PASSWORD_BYTES is rejected on decode
+        let mut wire_oversized_pw = legacy_wire.clone();
+        wire_oversized_pw.push((MAX_PUBLIC_PASSWORD_BYTES + 1) as u8);
+        wire_oversized_pw.extend(std::iter::repeat_n(b'a', MAX_PUBLIC_PASSWORD_BYTES + 1));
+        assert_eq!(
+            decode(&wire_oversized_pw),
+            Err(TunnelError::PayloadTooLarge {
+                actual: MAX_PUBLIC_PASSWORD_BYTES + 1,
+                max: MAX_PUBLIC_PASSWORD_BYTES,
+            })
+        );
+
+        // 7. Truncated password field on wire is rejected
+        let mut wire_trunc_pw = legacy_wire.clone();
+        wire_trunc_pw.push(4);
+        wire_trunc_pw.extend_from_slice(b"12");
+        assert!(matches!(
+            decode(&wire_trunc_pw),
+            Err(TunnelError::Truncated { .. })
+        ));
+
+        // 8. Trailing bytes after password field are rejected
+        let mut wire_trailing_pw = legacy_wire.clone();
+        wire_trailing_pw.push(2);
+        wire_trailing_pw.extend_from_slice(b"12EXTRA");
+        assert!(matches!(
+            decode(&wire_trailing_pw),
+            Err(TunnelError::TrailingBytes { .. })
+        ));
+
+        // 9. Invalid UTF-8 in password field is rejected
+        let mut wire_bad_utf8 = legacy_wire.clone();
+        wire_bad_utf8.push(2);
+        wire_bad_utf8.extend_from_slice(&[0xFF, 0xFE]);
+        assert_eq!(decode(&wire_bad_utf8), Err(TunnelError::InvalidUtf8));
+
+        // 10. Raw wire control characters in password are sanitized on decode
+        let mut wire_ctrl_pw = legacy_wire;
+        wire_ctrl_pw.push(6);
+        wire_ctrl_pw.extend_from_slice(b" 1\x002\x7F ");
+        assert_eq!(
+            decode(&wire_ctrl_pw).unwrap(),
+            TunnelMessage::RoomMeta {
+                tunnel_id: 0xAA00_BB11,
+                token: 0x0102_0304_0506_0708,
+                is_public: true,
+                raw_scsi: &scsi,
+                public_password: Some("12".to_owned()),
+            }
+        );
+
+        // 11. Multi-byte UTF-8 truncation respects character boundaries
+        let utf8_pw = "á".repeat(30); // 60 bytes (2 bytes per char)
+        let sanitized_utf8 = sanitize_public_password(&utf8_pw).unwrap();
+        assert_eq!(sanitized_utf8.len(), 48);
+        assert_eq!(sanitized_utf8.chars().count(), 24);
     }
 }

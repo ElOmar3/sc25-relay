@@ -293,6 +293,28 @@ pub fn parse_scsi(buf: &[u8]) -> Result<ServerInfo, Sc25Error> {
         });
     }
 
+    let (info, rest) = parse_scsi_with_rest(buf)?;
+    if !rest.is_empty() {
+        return Err(Sc25Error::TrailingBytes { count: rest.len() });
+    }
+    Ok(info)
+}
+
+/// Parses a valid leading Survivalcraft 2.5 `SCSI` packet from `buf` and returns its exact wire
+/// byte length, allowing optional trailing tunnel metadata fields to follow immediately after it.
+pub fn scsi_prefix_len(buf: &[u8]) -> Result<usize, Sc25Error> {
+    let (_, rest) = parse_scsi_with_rest(buf)?;
+    let consumed = buf.len().saturating_sub(rest.len());
+    if consumed > COMMS_MAX_PACKET_SIZE {
+        return Err(Sc25Error::PacketTooLarge {
+            actual: consumed,
+            max: COMMS_MAX_PACKET_SIZE,
+        });
+    }
+    Ok(consumed)
+}
+
+fn parse_scsi_with_rest(buf: &[u8]) -> Result<(ServerInfo, &[u8]), Sc25Error> {
     let mut cursor = buf;
 
     let packet_type = read_u8(&mut cursor, "Comms packet type")?;
@@ -341,26 +363,23 @@ pub fn parse_scsi(buf: &[u8]) -> Result<ServerInfo, Sc25Error> {
     let flags = read_u8(&mut cursor, "flags")?;
     let connect_nonce = read_array::<16>(&mut cursor, "connect_nonce")?;
 
-    if !cursor.is_empty() {
-        return Err(Sc25Error::TrailingBytes {
-            count: cursor.len(),
-        });
-    }
-
-    Ok(ServerInfo {
-        echo_time,
-        protocol,
-        game_version,
-        instance_name,
-        server_guid,
-        motd,
-        host_name,
-        game_mode,
-        current_players,
-        max_players,
-        flags,
-        connect_nonce,
-    })
+    Ok((
+        ServerInfo {
+            echo_time,
+            protocol,
+            game_version,
+            instance_name,
+            server_guid,
+            motd,
+            host_name,
+            game_mode,
+            current_players,
+            max_players,
+            flags,
+            connect_nonce,
+        },
+        cursor,
+    ))
 }
 
 /// Encodes a [`ServerInfo`] into a complete `SCSI` UDP datagram (reusing `out`).

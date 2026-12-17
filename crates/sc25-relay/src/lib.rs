@@ -13,8 +13,9 @@ use std::time::{Duration, Instant};
 
 use sc25_proto::sc25::parse_public_room_summary;
 use sc25_proto::tunnel::{
-    reject_reason_str, TunnelMessage, MAX_GAME_DATAGRAM_LEN, MAX_TUNNEL_DATAGRAM_LEN,
-    REJECT_REASON_INTERNAL_ERROR, REJECT_REASON_IP_LIMIT_REACHED, REJECT_REASON_POOL_EXHAUSTED,
+    reject_reason_str, sanitize_public_password, TunnelMessage, MAX_GAME_DATAGRAM_LEN,
+    MAX_TUNNEL_DATAGRAM_LEN, REJECT_REASON_INTERNAL_ERROR, REJECT_REASON_IP_LIMIT_REACHED,
+    REJECT_REASON_POOL_EXHAUSTED,
 };
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{mpsc, watch, RwLock};
@@ -704,6 +705,7 @@ async fn handle_control_packet(
             token,
             is_public,
             raw_scsi,
+            public_password,
         } => {
             let room_info = state.rooms.get_mut(&tunnel_id).and_then(|room| {
                 if ct_eq_u64(room.token, token) {
@@ -737,11 +739,20 @@ async fn handle_control_packet(
                 return;
             };
 
+            let sanitized_public_password = if summary.password_required {
+                public_password
+                    .as_deref()
+                    .and_then(sanitize_public_password)
+            } else {
+                None
+            };
+
             let now = Instant::now();
             let entry = PublicRoomEntry {
                 tunnel_id,
                 public_port,
                 summary,
+                public_password: sanitized_public_password,
                 room_created_at,
                 meta_updated_at: now,
                 meta_updated_unix_secs: current_unix_secs(),
