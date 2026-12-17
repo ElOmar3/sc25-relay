@@ -156,7 +156,7 @@ rustup target add aarch64-linux-android armv7-linux-androideabi
 cargo install cargo-ndk
 
 # 2. Compilar librerías nativas (.so) para arm64-v8a y armeabi-v7a
-cargo ndk -t arm64-v8a -t armeabi-v7a -p 26 -o android/app/src/main/jniLibs build -p sc25-host-jni
+cargo ndk -t arm64-v8a -t armeabi-v7a --platform 26 -o android/app/src/main/jniLibs build -p sc25-host-jni
 
 # 3. Ejecutar pruebas unitarias Kotlin y generar el APK debug
 cd android
