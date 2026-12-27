@@ -140,6 +140,8 @@ jobs:
           echo "ANDROID_NDK_ROOT=${NDK_PATH}" >> "$GITHUB_ENV"
 
       - name: Build native JNI libraries in release mode
+        env:
+          RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384"
         run: |
           cargo ndk -t arm64-v8a -t armeabi-v7a --platform 26 \
             -o android/app/src/main/jniLibs \
@@ -147,32 +149,62 @@ jobs:
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: 8.11.1
 
-      - name: Prepare optional release signing keystore
+      - name: Prepare required release signing keystore
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
-            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > /tmp/sc25-release.jks
-            echo "SC25_KEYSTORE_PATH=/tmp/sc25-release.jks" >> "$GITHUB_ENV"
-            echo "Release keystore configured."
-          else
-            echo "Release keystore secret not set; falling back to debug signing."
+          missing=0
+          for var in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [ -z "${!var}" ]; then
+              echo "::error::Missing required secret: ${var}"
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            echo "::error::Android release signing secrets are mandatory. Refusing to build an unsigned or debug-signed release APK."
+            exit 1
           fi
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > /tmp/sc25-release.jks
+          if [ ! -s /tmp/sc25-release.jks ]; then
+            echo "::error::Decoded keystore /tmp/sc25-release.jks is empty."
+            exit 1
+          fi
+          echo "SC25_KEYSTORE_PATH=/tmp/sc25-release.jks" >> "$GITHUB_ENV"
+          echo "Release keystore configured."
 
-      - name: Build Android release APK
+      - name: Run Kotlin unit tests and build signed Android release APK
         working-directory: android
         env:
+          SC25_REQUIRE_RELEASE_SIGNING: "true"
           SC25_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           SC25_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           SC25_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: gradle assembleRelease --stacktrace
+        run: |
+          chmod +x ./gradlew
+          ./gradlew testDebugUnitTest assembleRelease --stacktrace
 
       - name: Cleanup temporary keystore
         if: always()
         run: rm -f /tmp/sc25-release.jks
+
+      - name: Verify release APK signature (apksigner)
+        run: |
+          APK_PATH="android/app/build/outputs/apk/release/app-release.apk"
+          APKSIGNER="$(find "${ANDROID_HOME}/build-tools" -maxdepth 2 -name apksigner -type f | sort -V | tail -n 1)"
+          if [ -z "$APKSIGNER" ] || [ ! -x "$APKSIGNER" ]; then
+            echo "::error::apksigner not found under ${ANDROID_HOME}/build-tools"
+            exit 1
+          fi
+          CERT_OUTPUT="$("$APKSIGNER" verify --verbose --print-certs "$APK_PATH")"
+          echo "$CERT_OUTPUT"
+          if echo "$CERT_OUTPUT" | grep -qi "Android Debug"; then
+            echo "::error::Release APK is signed with an Android Debug certificate! Aborting."
+            exit 1
+          fi
 
       - name: Stage release APK
         run: |
@@ -211,10 +243,11 @@ jobs:
           sha256sum sc25-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Create GitHub Release
+      - name: Create Draft GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release create "${GITHUB_REF_NAME}" dist/* \
+            --draft \
             --title "${GITHUB_REF_NAME}" \
             --generate-notes

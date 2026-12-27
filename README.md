@@ -79,7 +79,7 @@ El proyecto está organizado como un workspace de Cargo + módulo nativo Android
 
 ### Para anfitriones en Android (App nativa)
 
-Descarga **`sc25-host-android.apk`** desde [Releases](https://github.com/ElOmar3/sc25-relay/releases) (o el artifact de CI `sc25-host-android-debug` para pruebas):
+Descarga **`sc25-host-android.apk`** desde [GitHub Releases](https://github.com/ElOmar3/sc25-relay/releases) (puedes verificar su integridad con `SHA256SUMS.txt`):
 
 1. Abre **SC25 Host** y pulsa **"Iniciar anfitrión"** (permite notificaciones y exclusión de optimización de batería si Android lo sugiere).
 2. Abre **Survivalcraft 2.5** y entra a tu mundo con el multijugador activado.
@@ -153,28 +153,29 @@ Requisitos: JDK 17, Android SDK (API 35), Android NDK, `cargo-ndk` y los targets
 ```bash
 # 1. Instalar targets y cargo-ndk (una sola vez)
 rustup target add aarch64-linux-android armv7-linux-androideabi
-cargo install cargo-ndk
+cargo install --locked cargo-ndk
 
-# 2. Compilar librerías nativas (.so) para arm64-v8a y armeabi-v7a
-cargo ndk -t arm64-v8a -t armeabi-v7a --platform 26 -o android/app/src/main/jniLibs build -p sc25-host-jni
+# 2. Compilar librerías nativas (.so) para arm64-v8a y armeabi-v7a (alineación 16 KB para Android 15+)
+RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384" \
+  cargo ndk -t arm64-v8a -t armeabi-v7a --platform 26 -o android/app/src/main/jniLibs build -p sc25-host-jni
 
-# 3. Ejecutar pruebas unitarias Kotlin y generar el APK debug
+# 3. Ejecutar pruebas unitarias Kotlin y generar el APK debug (en Windows usa .\gradlew.bat)
 cd android
-gradle testDebugUnitTest assembleDebug
+./gradlew testDebugUnitTest assembleDebug
 # Salida: android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
 ### Firma de producción en GitHub Actions (Release APK)
 
-Para que el workflow `release.yml` firme `sc25-host-android.apk` con tu llave oficial de release (en lugar de firma debug de respaldo):
+La firma de producción es **obligatoria** en `release.yml`: si falta cualquiera de los 4 secretos o el APK resulta firmado con un certificado debug, el workflow aborta antes de publicar. Además, el release se crea inicialmente como **borrador (`--draft`)** para descargar y probar el APK release firmado en un teléfono real antes de hacerlo público.
 
-1. Genera tu keystore una sola vez:
+1. Genera tu keystore una sola vez (fuera del repositorio y con respaldo seguro):
    ```bash
    keytool -genkeypair -v -keystore sc25-host-release.jks -alias sc25host \
      -keyalg RSA -keysize 2048 -validity 10000
    ```
 2. Codifica el keystore a Base64 y configura estos 4 secretos en **Settings → Secrets and variables → Actions** del repositorio:
-   - `ANDROID_KEYSTORE_BASE64`: contenido de `sc25-host-release.jks` en Base64 (una sola línea).
+   - `ANDROID_KEYSTORE_BASE64`: contenido de `sc25-host-release.jks` en Base64.
    - `ANDROID_KEYSTORE_PASSWORD`: contraseña del keystore.
    - `ANDROID_KEY_ALIAS`: alias de la llave (ej. `sc25host`).
    - `ANDROID_KEY_PASSWORD`: contraseña de la llave.

@@ -82,8 +82,10 @@ fun HostScreen(
     uiState: HostUiState,
     language: AppLanguage,
     showBatteryWarning: Boolean,
+    showNotificationWarning: Boolean,
     onLanguageChange: (AppLanguage) -> Unit,
     onRequestBatteryExemption: () -> Unit,
+    onOpenNotificationSettings: () -> Unit,
     onStartHost: () -> Unit,
     onStopHost: () -> Unit,
     onCopyAddress: (String) -> Unit,
@@ -135,6 +137,13 @@ fun HostScreen(
                 BatteryOptimizationCard(
                     strings = strings,
                     onRequestBatteryExemption = onRequestBatteryExemption,
+                )
+            }
+
+            if (showNotificationWarning) {
+                NotificationPermissionCard(
+                    strings = strings,
+                    onOpenNotificationSettings = onOpenNotificationSettings,
                 )
             }
 
@@ -422,6 +431,48 @@ private fun BatteryOptimizationCard(
             Text(
                 text = strings.batteryAction,
                 fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+        }
+    }
+}
+
+@Composable
+private fun NotificationPermissionCard(
+    strings: AppStrings,
+    onOpenNotificationSettings: () -> Unit,
+) {
+    CarbonCard(
+        backgroundColor = CarbonPalette.SurfaceSubtle,
+        borderColor = CarbonPalette.Border,
+    ) {
+        Text(
+            text = strings.notificationsDisabledTitle,
+            color = CarbonPalette.TextPrimary,
+            fontSize = 13.5.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            text = strings.notificationsDisabledBody,
+            color = CarbonPalette.TextSecondary,
+            fontSize = 12.sp,
+            lineHeight = 17.sp,
+        )
+        Spacer(modifier = Modifier.height(10.dp))
+        OutlinedButton(
+            onClick = onOpenNotificationSettings,
+            shape = RoundedCornerShape(9.dp),
+            border = BorderStroke(1.dp, CarbonPalette.Copper.copy(alpha = 0.55f)),
+            colors = ButtonDefaults.outlinedButtonColors(
+                containerColor = CarbonPalette.Card,
+                contentColor = CarbonPalette.CopperHighlight,
+            ),
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 7.dp),
+        ) {
+            Text(
+                text = strings.notificationsDisabledAction,
+                fontSize = 12.5.sp,
                 fontWeight = FontWeight.SemiBold,
             )
         }

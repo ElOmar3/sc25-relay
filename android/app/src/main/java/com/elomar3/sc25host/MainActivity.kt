@@ -30,6 +30,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.elomar3.sc25host.data.HostSessionRepository
+import com.elomar3.sc25host.model.HostUiState
 import com.elomar3.sc25host.service.HostForegroundService
 import com.elomar3.sc25host.ui.HostScreen
 import com.elomar3.sc25host.ui.i18n.AppLanguage
@@ -51,12 +52,23 @@ class MainActivity : ComponentActivity() {
                 var needsBatteryExemption by remember {
                     mutableStateOf(!isIgnoringBatteryOptimizations())
                 }
+                var notificationsGranted by remember {
+                    mutableStateOf(isNotificationsGranted())
+                }
+                var notificationPermissionDenied by remember {
+                    mutableStateOf(false)
+                }
 
                 val lifecycleOwner = LocalLifecycleOwner.current
                 DisposableEffect(lifecycleOwner) {
                     val observer = LifecycleEventObserver { _, event ->
                         if (event == Lifecycle.Event.ON_RESUME) {
                             needsBatteryExemption = !isIgnoringBatteryOptimizations()
+                            val granted = isNotificationsGranted()
+                            notificationsGranted = granted
+                            if (granted) {
+                                notificationPermissionDenied = false
+                            }
                         }
                     }
                     lifecycleOwner.lifecycle.addObserver(observer)
@@ -65,26 +77,32 @@ class MainActivity : ComponentActivity() {
 
                 val notificationPermissionLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.RequestPermission(),
-                ) {
+                ) { granted ->
+                    notificationsGranted = granted
+                    notificationPermissionDenied = !granted
                     HostForegroundService.start(applicationContext)
                 }
+
+                val showNotificationWarning =
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                        !notificationsGranted &&
+                        (notificationPermissionDenied || uiState !is HostUiState.Idle)
 
                 HostScreen(
                     uiState = uiState,
                     language = language,
                     showBatteryWarning = needsBatteryExemption,
+                    showNotificationWarning = showNotificationWarning,
                     onLanguageChange = { next ->
                         language = next
                         AppLanguage.save(applicationContext, next)
                         HostForegroundService.refreshNotification(applicationContext)
                     },
                     onRequestBatteryExemption = { requestIgnoreBatteryOptimizations() },
+                    onOpenNotificationSettings = { openNotificationSettings() },
                     onStartHost = {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                            ContextCompat.checkSelfPermission(
-                                this,
-                                Manifest.permission.POST_NOTIFICATIONS,
-                            ) != PackageManager.PERMISSION_GRANTED
+                            !isNotificationsGranted()
                         ) {
                             notificationPermissionLauncher.launch(
                                 Manifest.permission.POST_NOTIFICATIONS,
@@ -109,6 +127,32 @@ class MainActivity : ComponentActivity() {
                         openExternalUrl(WEB_DIRECTORY_URL)
                     },
                 )
+            }
+        }
+    }
+
+    private fun isNotificationsGranted(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true
+        return ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.POST_NOTIFICATIONS,
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun openNotificationSettings() {
+        val notificationSettingsIntent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+            putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+        }
+        try {
+            startActivity(notificationSettingsIntent)
+        } catch (_: ActivityNotFoundException) {
+            try {
+                val appDetailsIntent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                    data = Uri.parse("package:$packageName")
+                }
+                startActivity(appDetailsIntent)
+            } catch (_: ActivityNotFoundException) {
+                // Device does not expose app settings.
             }
         }
     }

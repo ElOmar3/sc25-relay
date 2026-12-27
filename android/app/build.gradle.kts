@@ -8,11 +8,19 @@ val releaseKeystorePath = System.getenv("SC25_KEYSTORE_PATH")
 val releaseKeystorePassword = System.getenv("SC25_KEYSTORE_PASSWORD")
 val releaseKeyAlias = System.getenv("SC25_KEY_ALIAS")
 val releaseKeyPassword = System.getenv("SC25_KEY_PASSWORD")
+val requireReleaseSigning = System.getenv("SC25_REQUIRE_RELEASE_SIGNING") == "true"
 val hasReleaseSigning = !releaseKeystorePath.isNullOrBlank() &&
     !releaseKeystorePassword.isNullOrBlank() &&
     !releaseKeyAlias.isNullOrBlank() &&
     !releaseKeyPassword.isNullOrBlank() &&
     file(releaseKeystorePath).exists()
+
+if (requireReleaseSigning && !hasReleaseSigning) {
+    throw GradleException(
+        "Release signing is required (SC25_REQUIRE_RELEASE_SIGNING=true), " +
+            "but signing environment variables or keystore file are missing.",
+    )
+}
 
 android {
     namespace = "com.elomar3.sc25host"

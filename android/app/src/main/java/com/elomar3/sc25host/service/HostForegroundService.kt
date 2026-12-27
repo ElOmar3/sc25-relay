@@ -32,6 +32,7 @@ import com.elomar3.sc25host.ui.i18n.AppLanguage
 import com.elomar3.sc25host.ui.i18n.AppStrings
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 class HostForegroundService : Service() {
@@ -41,6 +42,7 @@ class HostForegroundService : Service() {
         Thread(runnable, "sc25-host-native-ctrl").apply { isDaemon = true }
     }
     private val sessionGeneration = AtomicLong(0)
+    private val nativeSessionRunning = AtomicBoolean(false)
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
@@ -91,6 +93,8 @@ class HostForegroundService : Service() {
 
         val generation = sessionGeneration.incrementAndGet()
         nativeExecutor.execute {
+            if (sessionGeneration.get() != generation) return@execute
+
             if (!Sc25HostNative.ensureLoaded()) {
                 val errorState = HostUiState.Error(HostErrorCode.UNKNOWN)
                 HostSessionRepository.updateState(errorState)
@@ -112,19 +116,28 @@ class HostForegroundService : Service() {
             }
 
             val started = Sc25HostNative.nativeStart(callback, initialPublic, initialPassword)
-            if (!started && sessionGeneration.get() == generation) {
-                val errorState = HostUiState.Error(HostErrorCode.UNKNOWN)
-                HostSessionRepository.updateState(errorState)
-                mainHandler.post { updateNotification(errorState) }
+            if (!started) {
+                nativeSessionRunning.set(false)
+                if (sessionGeneration.get() == generation) {
+                    val errorState = HostUiState.Error(HostErrorCode.UNKNOWN)
+                    HostSessionRepository.updateState(errorState)
+                    mainHandler.post { updateNotification(errorState) }
+                }
+            } else if (sessionGeneration.get() != generation) {
+                nativeSessionRunning.set(false)
+                Sc25HostNative.nativeStop()
+            } else {
+                nativeSessionRunning.set(true)
             }
         }
     }
 
     private fun stopHostAndService() {
         sessionGeneration.incrementAndGet()
+        val needsNativeStop = nativeSessionRunning.getAndSet(false)
         nativeExecutor.execute {
             try {
-                if (Sc25HostNative.ensureLoaded()) {
+                if (needsNativeStop && Sc25HostNative.ensureLoaded()) {
                     Sc25HostNative.nativeStop()
                 }
             } finally {
@@ -323,16 +336,21 @@ class HostForegroundService : Service() {
 
     override fun onDestroy() {
         sessionGeneration.incrementAndGet()
-        try {
-            if (Sc25HostNative.ensureLoaded()) {
-                Sc25HostNative.nativeStop()
+        val needsNativeStop = nativeSessionRunning.getAndSet(false)
+        HostSessionRepository.updateState(HostUiState.Idle)
+        releaseLocks()
+        if (needsNativeStop && Sc25HostNative.ensureLoaded()) {
+            nativeExecutor.execute {
+                try {
+                    Sc25HostNative.nativeStop()
+                } finally {
+                    nativeExecutor.shutdown()
+                }
             }
-        } finally {
-            HostSessionRepository.updateState(HostUiState.Idle)
-            releaseLocks()
-            nativeExecutor.shutdownNow()
-            super.onDestroy()
+        } else {
+            nativeExecutor.shutdown()
         }
+        super.onDestroy()
     }
 
     companion object {
