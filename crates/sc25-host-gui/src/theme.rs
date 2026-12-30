@@ -201,11 +201,32 @@ pub fn paint_lang_selector(ui: &mut Ui, lang: &mut Language) {
 
 /// Paints a full-width primary copper button (switches to green confirmation style when `confirmed`).
 pub fn paint_copper_button(ui: &mut Ui, label: &str, confirmed: bool) -> Response {
-    let width = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 42.0), Sense::click());
-    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    paint_copper_button_enabled(ui, label, confirmed, true)
+}
 
-    let bg = if confirmed {
+/// Paints a full-width primary copper button with explicit `enabled` state.
+pub fn paint_copper_button_enabled(
+    ui: &mut Ui,
+    label: &str,
+    confirmed: bool,
+    enabled: bool,
+) -> Response {
+    let width = ui.available_width();
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 42.0), sense);
+    let resp = if enabled {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
+    };
+
+    let bg = if !enabled {
+        SURFACE_SUBTLE
+    } else if confirmed {
         STATUS_GREEN
     } else if resp.is_pointer_button_down_on() {
         COPPER_PRESSED
@@ -214,15 +235,24 @@ pub fn paint_copper_button(ui: &mut Ui, label: &str, confirmed: bool) -> Respons
     } else {
         COPPER
     };
+    let fg = if enabled { BG_CARBON } else { TEXT_SECONDARY };
 
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(10), bg);
+    if !enabled {
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(10),
+            Stroke::new(1.0, BORDER_CRISP),
+            StrokeKind::Inside,
+        );
+    }
     painter.text(
         rect.center(),
         Align2::CENTER_CENTER,
         label,
         FontId::proportional(14.5),
-        BG_CARBON,
+        fg,
     );
 
     resp

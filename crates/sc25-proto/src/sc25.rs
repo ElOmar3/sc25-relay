@@ -60,6 +60,57 @@ pub const FLAG_IS_FULL: u8 = 1 << 2;
 /// `ServerInfo::flags` bit 3: reserved status flag bit.
 pub const FLAG_BIT3_RESERVED: u8 = 1 << 3;
 
+/// Normalizes an optional local Survivalcraft 2.5 UDP port.
+///
+/// Treats `None` and `Some(0)` as automatic discovery (`None`), while preserving explicit
+/// ports in `1..=65535`.
+#[inline]
+pub const fn normalize_local_port(port: Option<u16>) -> Option<u16> {
+    match port {
+        Some(0) | None => None,
+        Some(port) => Some(port),
+    }
+}
+
+/// Returns the local UDP ports to probe on `127.0.0.1`.
+///
+/// When `local_port` is `Some(port)` (`1..=65535`), probes only that single custom port
+/// (matching Survivalcraft `2.5.62.0+` manual host port configuration). When `None` or
+/// `Some(0)`, returns the automatic Survivalcraft 2.5 discovery range `40200..=40209`.
+pub fn local_discovery_ports(local_port: Option<u16>) -> Vec<u16> {
+    match normalize_local_port(local_port) {
+        Some(port) => vec![port],
+        None => (PORT_SCAN_START..=PORT_SCAN_END).collect(),
+    }
+}
+
+/// Parses and validates a required local UDP port string in `1..=65535`.
+pub fn parse_local_port(raw: &str) -> Result<u16, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "invalid port '{trimmed}': expected integer 1..=65535"
+        ));
+    }
+    let port = trimmed
+        .parse::<u16>()
+        .map_err(|_| format!("invalid port '{trimmed}': expected integer 1..=65535"))?;
+    if port == 0 {
+        return Err(String::from("port must be between 1 and 65535"));
+    }
+    Ok(port)
+}
+
+/// Parses an optional local UDP port string: empty/whitespace yields `Ok(None)` (automatic
+/// `40200..=40209`), while non-empty strings must be valid integers in `1..=65535`.
+pub fn parse_optional_local_port(raw: &str) -> Result<Option<u16>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    parse_local_port(trimmed).map(Some)
+}
+
 /// Discovery query mode byte in `SCDQ` (offset 7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -927,5 +978,49 @@ mod tests {
                 max: SCSI_MAX_BLOCK_LEN,
             })
         );
+    }
+
+    #[test]
+    fn local_discovery_ports_handles_automatic_and_custom_ports() {
+        let auto_none = local_discovery_ports(None);
+        assert_eq!(
+            auto_none,
+            (PORT_SCAN_START..=PORT_SCAN_END).collect::<Vec<_>>()
+        );
+        assert_eq!(auto_none.len(), 10);
+
+        let auto_zero = local_discovery_ports(Some(0));
+        assert_eq!(auto_zero, auto_none);
+
+        assert_eq!(local_discovery_ports(Some(1)), vec![1]);
+        assert_eq!(local_discovery_ports(Some(45123)), vec![45123]);
+        assert_eq!(local_discovery_ports(Some(65535)), vec![65535]);
+
+        assert_eq!(normalize_local_port(None), None);
+        assert_eq!(normalize_local_port(Some(0)), None);
+        assert_eq!(normalize_local_port(Some(45123)), Some(45123));
+    }
+
+    #[test]
+    fn parse_local_port_and_optional_validate_range_strictly() {
+        assert_eq!(parse_local_port("1"), Ok(1));
+        assert_eq!(parse_local_port(" 40200 "), Ok(40200));
+        assert_eq!(parse_local_port("65535"), Ok(65535));
+
+        for invalid in [
+            "", "   ", "0", "65536", "99999", "-1", "abc", "40200a", "+40200",
+        ] {
+            assert!(
+                parse_local_port(invalid).is_err(),
+                "expected error for invalid port '{invalid}'"
+            );
+        }
+
+        assert_eq!(parse_optional_local_port(""), Ok(None));
+        assert_eq!(parse_optional_local_port("   "), Ok(None));
+        assert_eq!(parse_optional_local_port("45123"), Ok(Some(45123)));
+        assert!(parse_optional_local_port("0").is_err());
+        assert!(parse_optional_local_port("65536").is_err());
+        assert!(parse_optional_local_port("not-a-port").is_err());
     }
 }

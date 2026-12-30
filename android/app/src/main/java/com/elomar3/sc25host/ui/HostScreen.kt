@@ -1,5 +1,6 @@
 package com.elomar3.sc25host.ui
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -61,11 +62,14 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.elomar3.sc25host.model.HostUiState
+import com.elomar3.sc25host.model.LocalPortValidation
+import com.elomar3.sc25host.model.LocalPortValidator
 import com.elomar3.sc25host.model.ScanReason
 import com.elomar3.sc25host.ui.i18n.AppLanguage
 import com.elomar3.sc25host.ui.i18n.AppStrings
@@ -81,9 +85,12 @@ private const val MAX_PASSWORD_INPUT_CHARS = 48
 fun HostScreen(
     uiState: HostUiState,
     language: AppLanguage,
+    localPortInput: String,
+    activeLocalPort: Int,
     showBatteryWarning: Boolean,
     showNotificationWarning: Boolean,
     onLanguageChange: (AppLanguage) -> Unit,
+    onLocalPortInputChange: (String) -> Unit,
     onRequestBatteryExemption: () -> Unit,
     onOpenNotificationSettings: () -> Unit,
     onStartHost: () -> Unit,
@@ -95,7 +102,10 @@ fun HostScreen(
 ) {
     val strings = AppStrings.forLanguage(language)
     val scrollState = rememberScrollState()
+    val localPortValidation = LocalPortValidator.validate(localPortInput)
+    val isLocalPortValid = localPortValidation !is LocalPortValidation.Invalid
 
+    var advancedExpanded by remember { mutableStateOf(false) }
     var copiedNonce by remember { mutableIntStateOf(0) }
     var copiedActive by remember { mutableStateOf(false) }
 
@@ -151,6 +161,7 @@ fun HostScreen(
                 HostUiState.Idle -> {
                     IdleSection(
                         strings = strings,
+                        startEnabled = isLocalPortValid,
                         onStartHost = onStartHost,
                     )
                 }
@@ -158,6 +169,7 @@ fun HostScreen(
                 is HostUiState.Scanning -> {
                     ScanningSection(
                         reason = uiState.reason,
+                        activeLocalPort = activeLocalPort,
                         strings = strings,
                         onStopHost = onStopHost,
                     )
@@ -188,12 +200,24 @@ fun HostScreen(
                 is HostUiState.Error -> {
                     ErrorSection(
                         state = uiState,
+                        retryEnabled = isLocalPortValid,
                         strings = strings,
                         onRetry = onStartHost,
                         onStop = onStopHost,
                     )
                 }
             }
+
+            AdvancedSettingsCard(
+                expanded = advancedExpanded,
+                onToggleExpanded = { advancedExpanded = !advancedExpanded },
+                editable = uiState is HostUiState.Idle,
+                localPortInput = localPortInput,
+                activeLocalPort = activeLocalPort,
+                validation = localPortValidation,
+                strings = strings,
+                onLocalPortInputChange = onLocalPortInputChange,
+            )
 
             Spacer(modifier = Modifier.height(4.dp))
 
@@ -482,6 +506,7 @@ private fun NotificationPermissionCard(
 @Composable
 private fun IdleSection(
     strings: AppStrings,
+    startEnabled: Boolean,
     onStartHost: () -> Unit,
 ) {
     CarbonCard {
@@ -504,14 +529,154 @@ private fun IdleSection(
         CopperPrimaryButton(
             label = strings.startHostButton,
             confirmed = false,
+            enabled = startEnabled,
             onClick = onStartHost,
         )
     }
 }
 
 @Composable
+private fun AdvancedSettingsCard(
+    expanded: Boolean,
+    onToggleExpanded: () -> Unit,
+    editable: Boolean,
+    localPortInput: String,
+    activeLocalPort: Int,
+    validation: LocalPortValidation,
+    strings: AppStrings,
+    onLocalPortInputChange: (String) -> Unit,
+) {
+    val badgePort = if (editable) {
+        (validation as? LocalPortValidation.Custom)?.port ?: 0
+    } else {
+        activeLocalPort
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(CarbonPalette.Card)
+            .border(1.dp, CarbonPalette.Border, RoundedCornerShape(14.dp)),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onToggleExpanded)
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = if (expanded) "▾" else "▸",
+                    color = CarbonPalette.TextSecondary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+                Text(
+                    text = strings.advancedSettingsTitle,
+                    color = CarbonPalette.TextSecondary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+
+            if (!expanded && badgePort > 0) {
+                MetadataBadge(
+                    label = "${strings.gamePortBadgePrefix} $badgePort",
+                    background = CarbonPalette.Copper.copy(alpha = 0.14f),
+                    border = CarbonPalette.Copper.copy(alpha = 0.42f),
+                    textColor = CarbonPalette.CopperHighlight,
+                )
+            }
+        }
+
+        AnimatedVisibility(visible = expanded) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 16.dp, end = 16.dp, bottom = 14.dp),
+            ) {
+                HorizontalDivider(thickness = 1.dp, color = CarbonPalette.Border)
+                Spacer(modifier = Modifier.height(12.dp))
+
+                Text(
+                    text = strings.gamePortLabel,
+                    color = CarbonPalette.TextPrimary,
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+
+                val isError = editable && validation is LocalPortValidation.Invalid
+                val displayedValue = if (editable) {
+                    localPortInput
+                } else if (activeLocalPort > 0) {
+                    activeLocalPort.toString()
+                } else {
+                    ""
+                }
+
+                OutlinedTextField(
+                    value = displayedValue,
+                    onValueChange = onLocalPortInputChange,
+                    enabled = editable,
+                    singleLine = true,
+                    isError = isError,
+                    placeholder = {
+                        Text(
+                            text = strings.gamePortPlaceholder,
+                            color = CarbonPalette.TextSecondary,
+                            fontSize = 13.sp,
+                        )
+                    },
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Number,
+                        imeAction = ImeAction.Done,
+                    ),
+                    shape = RoundedCornerShape(9.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = CarbonPalette.Copper,
+                        unfocusedBorderColor = CarbonPalette.Border,
+                        disabledBorderColor = CarbonPalette.Border,
+                        errorBorderColor = CarbonPalette.StatusRed,
+                        focusedContainerColor = CarbonPalette.Background,
+                        unfocusedContainerColor = CarbonPalette.Background,
+                        disabledContainerColor = CarbonPalette.SurfaceSubtle,
+                        errorContainerColor = CarbonPalette.Background,
+                        focusedTextColor = CarbonPalette.TextPrimary,
+                        unfocusedTextColor = CarbonPalette.TextPrimary,
+                        disabledTextColor = CarbonPalette.TextSecondary,
+                        cursorColor = CarbonPalette.Copper,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                Spacer(modifier = Modifier.height(6.dp))
+                val (helperText, helperColor) = when {
+                    !editable -> strings.gamePortLockedHint to CarbonPalette.TextSecondary
+                    isError -> strings.gamePortInvalid to CarbonPalette.StatusRed
+                    else -> strings.gamePortHelper to CarbonPalette.TextSecondary
+                }
+                Text(
+                    text = helperText,
+                    color = helperColor,
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp,
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun ScanningSection(
     reason: ScanReason,
+    activeLocalPort: Int,
     strings: AppStrings,
     onStopHost: () -> Unit,
 ) {
@@ -534,6 +699,29 @@ private fun ScanningSection(
                     color = CarbonPalette.StatusAmber,
                     fontSize = 13.sp,
                     lineHeight = 19.sp,
+                )
+            }
+            Spacer(modifier = Modifier.height(14.dp))
+        }
+
+        if (activeLocalPort > 0) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(CarbonPalette.StatusAmber.copy(alpha = 0.10f))
+                    .border(
+                        1.dp,
+                        CarbonPalette.StatusAmber.copy(alpha = 0.42f),
+                        RoundedCornerShape(9.dp),
+                    )
+                    .padding(12.dp),
+            ) {
+                Text(
+                    text = strings.customPortScanningNotice(activeLocalPort),
+                    color = CarbonPalette.StatusAmber,
+                    fontSize = 12.5.sp,
+                    lineHeight = 18.sp,
                 )
             }
             Spacer(modifier = Modifier.height(14.dp))
@@ -1003,6 +1191,7 @@ private fun ActiveSection(
 @Composable
 private fun ErrorSection(
     state: HostUiState.Error,
+    retryEnabled: Boolean,
     strings: AppStrings,
     onRetry: () -> Unit,
     onStop: () -> Unit,
@@ -1026,6 +1215,7 @@ private fun ErrorSection(
         CopperPrimaryButton(
             label = strings.retryButton,
             confirmed = false,
+            enabled = retryEnabled,
             onClick = onRetry,
         )
         Spacer(modifier = Modifier.height(8.dp))
@@ -1092,10 +1282,12 @@ private fun StepRow(
 private fun CopperPrimaryButton(
     label: String,
     confirmed: Boolean,
+    enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     Button(
         onClick = onClick,
+        enabled = enabled,
         modifier = Modifier
             .fillMaxWidth()
             .height(48.dp),
@@ -1103,6 +1295,8 @@ private fun CopperPrimaryButton(
         colors = ButtonDefaults.buttonColors(
             containerColor = if (confirmed) CarbonPalette.StatusGreen else CarbonPalette.Copper,
             contentColor = CarbonPalette.Background,
+            disabledContainerColor = CarbonPalette.SurfaceSubtle,
+            disabledContentColor = CarbonPalette.TextSecondary,
         ),
     ) {
         Text(

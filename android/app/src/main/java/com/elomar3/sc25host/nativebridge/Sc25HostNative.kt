@@ -21,6 +21,7 @@ object Sc25HostNative {
         callback: StatusCallback,
         initialPublic: Boolean,
         initialPassword: String?,
+        localPort: Int,
     ): Boolean
 
     @JvmStatic

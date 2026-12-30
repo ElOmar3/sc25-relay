@@ -5,8 +5,9 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sc25_proto::sc25::{
-    build_scdq, format_hex_dump, format_hex_lower, parse_scsi, DiscoveryFlag, ServerInfo,
-    COMMS_RECV_BUFFER_SIZE, DEFAULT_PORT, PORT_SCAN_END, PORT_SCAN_START, PROTOCOL_VERSION,
+    build_scdq, format_hex_dump, format_hex_lower, local_discovery_ports, parse_local_port,
+    parse_scsi, DiscoveryFlag, ServerInfo, COMMS_RECV_BUFFER_SIZE, DEFAULT_PORT, PORT_SCAN_END,
+    PORT_SCAN_START, PROTOCOL_VERSION,
 };
 
 const DEFAULT_TIMEOUT_MS: u64 = 1500;
@@ -14,6 +15,7 @@ const DEFAULT_TIMEOUT_MS: u64 = 1500;
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CliConfig {
     target: Option<SocketAddr>,
+    local_port: Option<u16>,
     timeout: Duration,
     flag: DiscoveryFlag,
     show_hex: bool,
@@ -45,16 +47,21 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let targets = build_targets(cfg.target);
+    let targets = build_targets(cfg.target, cfg.local_port);
     let echo_time = current_echo_time();
 
-    match cfg.target {
-        Some(addr) => println!(
+    match (cfg.target, cfg.local_port) {
+        (Some(addr), _) => println!(
             "Probing Survivalcraft 2.5 target {addr} (flag={}, timeout={} ms)...",
             cfg.flag as u8,
             cfg.timeout.as_millis()
         ),
-        None => println!(
+        (None, Some(port)) => println!(
+            "Probing Survivalcraft 2.5 on 127.0.0.1:{port} (flag={}, timeout={} ms)...",
+            cfg.flag as u8,
+            cfg.timeout.as_millis()
+        ),
+        (None, None) => println!(
             "Scanning Survivalcraft 2.5 on 127.0.0.1:{PORT_SCAN_START}..={PORT_SCAN_END} (flag={}, timeout={} ms)...",
             cfg.flag as u8,
             cfg.timeout.as_millis()
@@ -93,7 +100,8 @@ fn print_usage() {
     println!();
     println!("OPTIONS:");
     println!("    -t, --target <IP[:PORT]>   Probe a specific IPv4/IPv6 endpoint (default port: {DEFAULT_PORT})");
-    println!("                               Without --target, scans 127.0.0.1:{PORT_SCAN_START}..={PORT_SCAN_END}");
+    println!("                               Without --target or --local-port, scans 127.0.0.1:{PORT_SCAN_START}..={PORT_SCAN_END}");
+    println!("        --local-port <PORT>    Probe a specific local Survivalcraft 2.5 UDP port on 127.0.0.1 (1..=65535)");
     println!(
         "        --hex                  Always print full hex + ASCII dump of received datagrams"
     );
@@ -106,6 +114,7 @@ fn print_usage() {
 
 fn parse_args(args: &[String]) -> Result<CliConfig, String> {
     let mut target: Option<SocketAddr> = None;
+    let mut local_port: Option<u16> = None;
     let mut timeout_ms: u64 = DEFAULT_TIMEOUT_MS;
     let mut flag = DiscoveryFlag::Directed;
     let mut show_hex = false;
@@ -131,6 +140,13 @@ fn parse_args(args: &[String]) -> Result<CliConfig, String> {
                     .ok_or_else(|| format!("missing value for {arg}"))?;
                 target = Some(parse_target_addr(value)?);
             }
+            "--local-port" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| String::from("missing value for --local-port"))?;
+                local_port = Some(parse_local_port_arg(value)?);
+            }
             "--timeout-ms" => {
                 i += 1;
                 let value = args
@@ -141,6 +157,8 @@ fn parse_args(args: &[String]) -> Result<CliConfig, String> {
             other => {
                 if let Some(val) = other.strip_prefix("--target=") {
                     target = Some(parse_target_addr(val)?);
+                } else if let Some(val) = other.strip_prefix("--local-port=") {
+                    local_port = Some(parse_local_port_arg(val)?);
                 } else if let Some(val) = other.strip_prefix("--timeout-ms=") {
                     timeout_ms = parse_timeout_ms(val)?;
                 } else {
@@ -151,12 +169,28 @@ fn parse_args(args: &[String]) -> Result<CliConfig, String> {
         i += 1;
     }
 
+    if !show_help && target.is_some() && local_port.is_some() {
+        return Err(String::from(
+            "--local-port cannot be combined with --target (specify the port in --target <IP:PORT> instead)",
+        ));
+    }
+
     Ok(CliConfig {
         target,
+        local_port,
         timeout: Duration::from_millis(timeout_ms),
         flag,
         show_hex,
         show_help,
+    })
+}
+
+fn parse_local_port_arg(raw: &str) -> Result<u16, String> {
+    parse_local_port(raw).map_err(|_| {
+        format!(
+            "invalid --local-port '{}': expected integer 1..=65535",
+            raw.trim()
+        )
     })
 }
 
@@ -191,10 +225,11 @@ fn parse_timeout_ms(raw: &str) -> Result<u64, String> {
     Ok(ms)
 }
 
-fn build_targets(target: Option<SocketAddr>) -> Vec<SocketAddr> {
+fn build_targets(target: Option<SocketAddr>, local_port: Option<u16>) -> Vec<SocketAddr> {
     match target {
         Some(addr) => vec![addr],
-        None => (PORT_SCAN_START..=PORT_SCAN_END)
+        None => local_discovery_ports(local_port)
+            .into_iter()
             .map(|port| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port))
             .collect(),
     }
@@ -371,6 +406,7 @@ mod tests {
     fn cli_arg_parsing_defaults_and_options() {
         let default_cfg = parse_args(&[]).unwrap();
         assert_eq!(default_cfg.target, None);
+        assert_eq!(default_cfg.local_port, None);
         assert_eq!(
             default_cfg.timeout,
             Duration::from_millis(DEFAULT_TIMEOUT_MS)
@@ -378,6 +414,7 @@ mod tests {
         assert_eq!(default_cfg.flag, DiscoveryFlag::Directed);
         assert!(!default_cfg.show_hex);
         assert!(!default_cfg.show_help);
+        assert_eq!(build_targets(None, None).len(), 10);
 
         let args: Vec<String> = [
             "--target",
@@ -392,9 +429,52 @@ mod tests {
         .collect();
         let cfg = parse_args(&args).unwrap();
         assert_eq!(cfg.target, Some("127.0.0.1:40205".parse().unwrap()));
+        assert_eq!(cfg.local_port, None);
         assert_eq!(cfg.timeout, Duration::from_millis(800));
         assert_eq!(cfg.flag, DiscoveryFlag::Lan);
         assert!(cfg.show_hex);
+
+        // --local-port targets only 127.0.0.1:<port>
+        let custom_args: Vec<String> = ["--local-port", "45123"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let custom_cfg = parse_args(&custom_args).unwrap();
+        assert_eq!(custom_cfg.target, None);
+        assert_eq!(custom_cfg.local_port, Some(45123));
+        assert_eq!(
+            build_targets(custom_cfg.target, custom_cfg.local_port),
+            vec!["127.0.0.1:45123".parse().unwrap()]
+        );
+
+        let custom_eq: Vec<String> = ["--local-port=65535"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(parse_args(&custom_eq).unwrap().local_port, Some(65535));
+
+        // Invalid --local-port values rejected
+        for invalid in ["0", "65536", "-1", "abc", ""] {
+            let bad_port: Vec<String> = ["--local-port", invalid]
+                .into_iter()
+                .map(String::from)
+                .collect();
+            assert!(
+                parse_args(&bad_port).is_err(),
+                "expected error for --local-port '{invalid}'"
+            );
+        }
+
+        // Missing value for --local-port rejected
+        let missing: Vec<String> = ["--local-port"].into_iter().map(String::from).collect();
+        assert!(parse_args(&missing).is_err());
+
+        // Combining --target and --local-port rejected
+        let conflict: Vec<String> = ["--target", "127.0.0.1:40200", "--local-port", "45123"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert!(parse_args(&conflict).is_err());
 
         // Bare IP defaults to 40200
         let bare: Vec<String> = ["--target=192.168.1.10"]

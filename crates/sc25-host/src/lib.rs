@@ -24,6 +24,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sc25_proto::sc25::{
     build_scdq, parse_scsi, DiscoveryFlag, ServerInfo, PORT_SCAN_END, PORT_SCAN_START,
 };
+pub use sc25_proto::sc25::{
+    local_discovery_ports, normalize_local_port, parse_local_port, parse_optional_local_port,
+};
 use sc25_proto::tunnel::{
     reject_reason_str, sanitize_public_password, TunnelMessage, MAX_GAME_DATAGRAM_LEN,
     MAX_ROOM_META_SCSI_LEN, MAX_TUNNEL_DATAGRAM_LEN,
@@ -568,13 +571,12 @@ fn parse_env_bool(value: Option<&str>) -> bool {
 }
 
 fn parse_port_arg(raw: &str) -> Result<u16, String> {
-    let port = raw
-        .parse::<u16>()
-        .map_err(|_| format!("invalid --local-port '{raw}': expected integer 1..=65535"))?;
-    if port == 0 {
-        return Err(String::from("--local-port must be between 1 and 65535"));
-    }
-    Ok(port)
+    parse_local_port(raw).map_err(|_| {
+        format!(
+            "invalid --local-port '{}': expected integer 1..=65535",
+            raw.trim()
+        )
+    })
 }
 
 /// Resolves the relay address string, preferring IPv4 for Survivalcraft 2.5 compatibility.
@@ -995,26 +997,23 @@ async fn detect_or_wait_local_world(
         }
     }
 
-    let ports: Vec<u16> = match config.local_port {
-        Some(port) => {
-            if config.emit_console_logs {
+    let ports = local_discovery_ports(config.local_port);
+    if config.emit_console_logs {
+        match config.local_port {
+            Some(port) => {
                 println!(
                     "[host] waiting for Survivalcraft 2.5 world on 127.0.0.1:{port} (SCDQ flag=0 every {}s)...",
                     config.detect_interval.as_secs()
                 );
             }
-            vec![port]
-        }
-        None => {
-            if config.emit_console_logs {
+            None => {
                 println!(
                     "[host] scanning 127.0.0.1:{PORT_SCAN_START}..={PORT_SCAN_END} for an active Survivalcraft 2.5 world (every {}s)...",
                     config.detect_interval.as_secs()
                 );
             }
-            (PORT_SCAN_START..=PORT_SCAN_END).collect()
         }
-    };
+    }
 
     loop {
         if drain_pending_commands(cmd_rx, is_public, public_password) {
@@ -2410,12 +2409,64 @@ mod tests {
         assert!(!opts_env_pw_private.config.public_listing);
         assert_eq!(opts_env_pw_private.config.public_password, None);
 
-        // --local-port 0 must fail
-        let bad_port: Vec<String> = ["--relay", "127.0.0.1:40199", "--local-port", "0"]
+        // --local-port custom port without --no-wait works cleanly (SC 2.5.62.0+)
+        let custom_port_args: Vec<String> = ["--local-port", "45123"]
             .into_iter()
             .map(String::from)
             .collect();
-        assert!(parse_args_with_env(&bad_port, None).is_err());
+        let custom_opts = parse_args_with_env(&custom_port_args, None).unwrap();
+        assert_eq!(custom_opts.config.local_port, Some(45123));
+        assert!(!custom_opts.config.no_wait);
+
+        // Boundary valid ports 1 and 65535
+        let min_port: Vec<String> = ["--local-port=1"].into_iter().map(String::from).collect();
+        assert_eq!(
+            parse_args_with_env(&min_port, None)
+                .unwrap()
+                .config
+                .local_port,
+            Some(1)
+        );
+        let max_port: Vec<String> = ["--local-port=65535"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            parse_args_with_env(&max_port, None)
+                .unwrap()
+                .config
+                .local_port,
+            Some(65535)
+        );
+
+        // Invalid --local-port values must fail with clear errors
+        for invalid in ["0", "65536", "-1", "abc", "", "40200xyz"] {
+            let bad_args: Vec<String> = ["--relay", "127.0.0.1:40199", "--local-port", invalid]
+                .into_iter()
+                .map(String::from)
+                .collect();
+            assert!(
+                parse_args_with_env(&bad_args, None).is_err(),
+                "expected error for --local-port '{invalid}'"
+            );
+        }
+
+        // Missing value for --local-port must fail
+        let missing_port: Vec<String> = ["--local-port"].into_iter().map(String::from).collect();
+        assert!(parse_args_with_env(&missing_port, None).is_err());
+
+        // HostConfig::validate rejects Some(0) and accepts None / Some(1..=65535)
+        let mut cfg_zero = HostConfig::new("127.0.0.1:40199");
+        cfg_zero.local_port = Some(0);
+        assert!(cfg_zero.validate().is_err());
+
+        let mut cfg_custom = HostConfig::new("127.0.0.1:40199");
+        cfg_custom.local_port = Some(45123);
+        assert!(cfg_custom.validate().is_ok());
+
+        let cfg_auto = HostConfig::new("127.0.0.1:40199");
+        assert_eq!(cfg_auto.local_port, None);
+        assert!(cfg_auto.validate().is_ok());
     }
 
     #[test]

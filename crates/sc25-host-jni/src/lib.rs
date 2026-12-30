@@ -11,11 +11,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
-use jni::sys::{jboolean, JNI_FALSE, JNI_TRUE};
+use jni::sys::{jboolean, jint, JNI_FALSE, JNI_TRUE};
 use jni::{JNIEnv, JavaVM};
 use sc25_host::{
-    spawn_host_engine, ActiveSessionInfo, FriendlyError, HostConfig, HostHandle, HostStatus,
-    ScanReason, DEFAULT_RELAY_ADDR, RELAY_ENV_VAR,
+    normalize_local_port, spawn_host_engine, ActiveSessionInfo, FriendlyError, HostConfig,
+    HostHandle, HostStatus, ScanReason, DEFAULT_RELAY_ADDR, RELAY_ENV_VAR,
 };
 use tokio::runtime::{Builder as RuntimeBuilder, Handle as RuntimeHandle, Runtime};
 use tokio::task::JoinHandle;
@@ -142,12 +142,13 @@ impl SessionManager {
         &self,
         initial_public: bool,
         initial_password: Option<String>,
+        local_port: Option<u16>,
         on_status: F,
     ) -> bool
     where
         F: Fn(&str) + Send + Sync + 'static,
     {
-        let config = build_android_host_config(initial_public, initial_password);
+        let config = build_android_host_config(initial_public, initial_password, local_port);
         self.start_with_config(config, on_status)
     }
 
@@ -199,10 +200,24 @@ fn normalize_optional_password(password: Option<String>) -> Option<String> {
     })
 }
 
+/// Validates a raw JNI `localPort` integer (`0` = automatic `40200..=40209`, `1..=65535` = custom).
+pub fn parse_android_local_port(raw_port: i32) -> Result<Option<u16>, String> {
+    if raw_port == 0 {
+        Ok(None)
+    } else if (1..=i32::from(u16::MAX)).contains(&raw_port) {
+        Ok(Some(raw_port as u16))
+    } else {
+        Err(format!(
+            "invalid local_port {raw_port}: expected 0 (automatic) or 1..=65535"
+        ))
+    }
+}
+
 /// Builds the default [`HostConfig`] used by Android sessions.
 pub fn build_android_host_config(
     initial_public: bool,
     initial_password: Option<String>,
+    local_port: Option<u16>,
 ) -> HostConfig {
     let relay = std::env::var(RELAY_ENV_VAR)
         .ok()
@@ -211,6 +226,7 @@ pub fn build_android_host_config(
         .unwrap_or_else(|| DEFAULT_RELAY_ADDR.to_owned());
 
     let mut cfg = HostConfig::new(relay);
+    cfg.local_port = normalize_local_port(local_port);
     cfg.emit_console_logs = false;
     cfg.copy_to_clipboard = false;
     cfg.public_listing = initial_public;
@@ -345,7 +361,9 @@ fn invoke_java_status_callback(jvm: &JavaVM, callback: &GlobalRef, json: &str) {
     }
 }
 
-/// JNI entry point for `Sc25HostNative.nativeStart(callback, initialPublic, initialPassword)`.
+/// JNI entry point for `Sc25HostNative.nativeStart(callback, initialPublic, initialPassword, localPort)`.
+///
+/// `localPort == 0` preserves automatic discovery on `40200..=40209`; `1..=65535` targets that port.
 #[no_mangle]
 pub extern "system" fn Java_com_elomar3_sc25host_nativebridge_Sc25HostNative_nativeStart<'local>(
     mut env: JNIEnv<'local>,
@@ -353,10 +371,15 @@ pub extern "system" fn Java_com_elomar3_sc25host_nativebridge_Sc25HostNative_nat
     callback: JObject<'local>,
     initial_public: jboolean,
     initial_password: JString<'local>,
+    local_port: jint,
 ) -> jboolean {
     if callback.is_null() {
         return JNI_FALSE;
     }
+
+    let Ok(parsed_local_port) = parse_android_local_port(local_port) else {
+        return JNI_FALSE;
+    };
 
     let Ok(jvm) = env.get_java_vm() else {
         let _ = env.exception_clear();
@@ -369,10 +392,14 @@ pub extern "system" fn Java_com_elomar3_sc25host_nativebridge_Sc25HostNative_nat
 
     let password = read_nullable_jstring(&mut env, &initial_password);
     let jvm = Arc::new(jvm);
-    let started =
-        GLOBAL_MANAGER.start_with_callback(initial_public != JNI_FALSE, password, move |json| {
+    let started = GLOBAL_MANAGER.start_with_callback(
+        initial_public != JNI_FALSE,
+        password,
+        parsed_local_port,
+        move |json| {
             invoke_java_status_callback(&jvm, &callback_ref, json);
-        });
+        },
+    );
 
     if started {
         JNI_TRUE
@@ -527,9 +554,10 @@ mod tests {
 
     #[test]
     fn android_config_respects_privacy_and_sanitizes_blank_password() {
-        let private_cfg = build_android_host_config(false, Some(String::from("secret")));
+        let private_cfg = build_android_host_config(false, Some(String::from("secret")), None);
         assert!(!private_cfg.public_listing);
         assert_eq!(private_cfg.public_password, None);
+        assert_eq!(private_cfg.local_port, None);
         assert!(!private_cfg.emit_console_logs);
         assert!(!private_cfg.copy_to_clipboard);
         assert_eq!(
@@ -537,13 +565,31 @@ mod tests {
             Some(ANDROID_MAX_REGISTER_ATTEMPTS)
         );
 
-        let public_blank = build_android_host_config(true, Some(String::from("   ")));
+        let public_blank = build_android_host_config(true, Some(String::from("   ")), Some(0));
         assert!(public_blank.public_listing);
         assert_eq!(public_blank.public_password, None);
+        assert_eq!(public_blank.local_port, None);
 
-        let public_pw = build_android_host_config(true, Some(String::from("  clave123  ")));
+        let public_pw =
+            build_android_host_config(true, Some(String::from("  clave123  ")), Some(45123));
         assert!(public_pw.public_listing);
         assert_eq!(public_pw.public_password.as_deref(), Some("clave123"));
+        assert_eq!(public_pw.local_port, Some(45123));
+        assert!(public_pw.validate().is_ok());
+    }
+
+    #[test]
+    fn parse_android_local_port_accepts_zero_and_valid_range_and_rejects_invalid() {
+        assert_eq!(parse_android_local_port(0), Ok(None));
+        assert_eq!(parse_android_local_port(1), Ok(Some(1)));
+        assert_eq!(parse_android_local_port(40200), Ok(Some(40200)));
+        assert_eq!(parse_android_local_port(45123), Ok(Some(45123)));
+        assert_eq!(parse_android_local_port(65535), Ok(Some(65535)));
+
+        assert!(parse_android_local_port(-1).is_err());
+        assert!(parse_android_local_port(-40200).is_err());
+        assert!(parse_android_local_port(65536).is_err());
+        assert!(parse_android_local_port(i32::MAX).is_err());
     }
 
     #[test]

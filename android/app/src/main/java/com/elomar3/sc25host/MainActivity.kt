@@ -21,8 +21,10 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
@@ -31,6 +33,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.elomar3.sc25host.data.HostSessionRepository
 import com.elomar3.sc25host.model.HostUiState
+import com.elomar3.sc25host.model.LocalPortValidator
 import com.elomar3.sc25host.service.HostForegroundService
 import com.elomar3.sc25host.ui.HostScreen
 import com.elomar3.sc25host.ui.i18n.AppLanguage
@@ -48,7 +51,10 @@ class MainActivity : ComponentActivity() {
         setContent {
             CarbonTheme {
                 val uiState by HostSessionRepository.state.collectAsStateWithLifecycle()
+                val activeLocalPort by HostSessionRepository.activeLocalPort.collectAsStateWithLifecycle()
                 var language by remember { mutableStateOf(AppLanguage.load(applicationContext)) }
+                var localPortInput by rememberSaveable { mutableStateOf("") }
+                var pendingStartLocalPort by rememberSaveable { mutableIntStateOf(0) }
                 var needsBatteryExemption by remember {
                     mutableStateOf(!isIgnoringBatteryOptimizations())
                 }
@@ -80,7 +86,10 @@ class MainActivity : ComponentActivity() {
                 ) { granted ->
                     notificationsGranted = granted
                     notificationPermissionDenied = !granted
-                    HostForegroundService.start(applicationContext)
+                    HostForegroundService.start(
+                        applicationContext,
+                        localPort = pendingStartLocalPort,
+                    )
                 }
 
                 val showNotificationWarning =
@@ -91,6 +100,8 @@ class MainActivity : ComponentActivity() {
                 HostScreen(
                     uiState = uiState,
                     language = language,
+                    localPortInput = localPortInput,
+                    activeLocalPort = activeLocalPort,
                     showBatteryWarning = needsBatteryExemption,
                     showNotificationWarning = showNotificationWarning,
                     onLanguageChange = { next ->
@@ -98,9 +109,19 @@ class MainActivity : ComponentActivity() {
                         AppLanguage.save(applicationContext, next)
                         HostForegroundService.refreshNotification(applicationContext)
                     },
+                    onLocalPortInputChange = { next ->
+                        if (next.length <= LocalPortValidator.MAX_INPUT_LENGTH &&
+                            next.all { it.isDigit() }
+                        ) {
+                            localPortInput = next
+                        }
+                    },
                     onRequestBatteryExemption = { requestIgnoreBatteryOptimizations() },
                     onOpenNotificationSettings = { openNotificationSettings() },
                     onStartHost = {
+                        val validatedPort =
+                            LocalPortValidator.toNativePortOrNull(localPortInput) ?: return@HostScreen
+                        pendingStartLocalPort = validatedPort
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                             !isNotificationsGranted()
                         ) {
@@ -108,7 +129,10 @@ class MainActivity : ComponentActivity() {
                                 Manifest.permission.POST_NOTIFICATIONS,
                             )
                         } else {
-                            HostForegroundService.start(applicationContext)
+                            HostForegroundService.start(
+                                applicationContext,
+                                localPort = validatedPort,
+                            )
                         }
                     },
                     onStopHost = {

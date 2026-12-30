@@ -10,8 +10,15 @@ object HostSessionRepository {
     private val _state = MutableStateFlow<HostUiState>(HostUiState.Idle)
     val state: StateFlow<HostUiState> = _state.asStateFlow()
 
+    private val _activeLocalPort = MutableStateFlow(0)
+    val activeLocalPort: StateFlow<Int> = _activeLocalPort.asStateFlow()
+
     fun updateState(next: HostUiState) {
         _state.value = next
+    }
+
+    fun updateActiveLocalPort(port: Int) {
+        _activeLocalPort.value = if (port in 1..65535) port else 0
     }
 
     fun currentActiveAddress(): String? =

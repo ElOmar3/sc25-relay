@@ -21,7 +21,7 @@ Todas las versiones compiladas y sus sumas `SHA256SUMS.txt` se publican en [GitH
 
 ## ¿Qué problema resuelve?
 
-Survivalcraft 2.5 incorpora multijugador nativo sobre **UDP puro** (puertos **40200–40209** por defecto). En red local (LAN) funciona de inmediato, pero al jugar por internet aparecen dos barreras habituales:
+Survivalcraft 2.5 incorpora multijugador nativo sobre **UDP puro** (puertos **40200–40209** por defecto, o un puerto manual configurable desde **Survivalcraft `2.5.62.0`**). En red local (LAN) funciona de inmediato, pero al jugar por internet aparecen dos barreras habituales:
 
 1. **NAT / CGNAT y routers domésticos:** la mayoría de proveedores de internet domésticos y móviles no permiten abrir puertos hacia la PC o celular del host.
 2. **Conexión solo por IP numérica:** el campo *Server Address* del juego acepta únicamente direcciones IPv4 o IPv6 numéricas con puerto (`IP:PUERTO`), sin resolución DNS.
@@ -82,6 +82,7 @@ El proyecto está organizado como un workspace de Cargo + módulo nativo Android
 Descarga **`sc25-host-android.apk`** desde [GitHub Releases](https://github.com/ElOmar3/sc25-relay/releases) (puedes verificar su integridad con `SHA256SUMS.txt`):
 
 1. Abre **SC25 Host** y pulsa **"Iniciar anfitrión"** (permite notificaciones y exclusión de optimización de batería si Android lo sugiere).
+   - *Opcional (Survivalcraft `2.5.62.0+`):* si cambiaste el puerto manual en el juego, despliega **"Ajustes avanzados → Puerto del juego"** antes de iniciar (vacío = autodetección `40200–40209`).
 2. Abre **Survivalcraft 2.5** y entra a tu mundo con el multijugador activado.
 3. En cuanto aparezca la notificación persistente **"En línea"**, pulsa **"Copiar dirección"** sin salir del juego y compártela con tus amigos.
 
@@ -90,8 +91,9 @@ Descarga **`sc25-host-android.apk`** desde [GitHub Releases](https://github.com/
 La descarga recomendada para jugadores en Windows es **`sc25-host-gui-windows-x86_64.exe`** (disponible en [Releases](https://github.com/ElOmar3/sc25-relay/releases)):
 
 1. Abre **Survivalcraft 2.5** y entra a tu mundo con el multijugador activado.
-2. Abre **`sc25-host-gui-windows-x86_64.exe`** (sin consola negra, con interfaz en español/inglés):
-   - Detecta automáticamente tu mundo y prepara la dirección lista para compartir.
+2. Abre **`sc25-host-gui-windows-x86_64.exe`** (sin consola negra, con interfaz en español/inglés) y pulsa **"Iniciar anfitrión"**:
+   - Detecta automáticamente tu mundo (`40200–40209`) y prepara la dirección lista para compartir.
+   - *Opcional (Survivalcraft `2.5.62.0+`):* si configuraste un puerto manual en el juego, despliega **"Opciones avanzadas → Puerto del juego"** antes de iniciar.
    - **Copia automáticamente la dirección al portapapeles** y muestra los datos de tu mundo en vivo.
    - Incluye interruptor en vivo **"Mostrar en la lista pública"** (apagado por defecto) y opción para compartir contraseña si tu mundo tiene clave, sincronizado en **[https://sc25-web.pages.dev/](https://sc25-web.pages.dev/)** sin desconectar a nadie.
 3. Comparte la dirección con tus amigos para que la peguen en *Join Game → Server Address*.
@@ -99,8 +101,14 @@ La descarga recomendada para jugadores en Windows es **`sc25-host-gui-windows-x8
 ### Para usuarios avanzados / scripts (CLI `sc25-host`)
 
 ```bash
-# Uso directo en modo privado (relay por defecto: relay.laniatek.online:40199)
+# Uso directo en modo privado (relay por defecto: relay.laniatek.online:40199; autodetección 40200–40209)
 sc25-host
+
+# Apuntar a un puerto local personalizado (Survivalcraft 2.5.62.0+)
+sc25-host --local-port 45123
+
+# Sondear un puerto local personalizado con sc25-probe
+sc25-probe --local-port 45123
 
 # Publicar la partida en el directorio público web (https://sc25-web.pages.dev/)
 sc25-host --public

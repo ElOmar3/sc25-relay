@@ -1750,3 +1750,66 @@ async fn world_close_unregisters_room_and_reconnects_automatically() {
     let _ = timeout(Duration::from_secs(3), relay_handle).await.unwrap();
     mock.stop().await;
 }
+
+#[tokio::test]
+async fn custom_local_port_probes_only_configured_port_and_forwards_directly() {
+    let unrelated_mock = MockSc25Server::start().await;
+    let target_mock = MockSc25Server::start().await;
+    let (port_start, port_end) = pick_free_port_range(2).await;
+
+    let relay_cfg = RelayConfig {
+        port_start,
+        port_end,
+        room_timeout: Duration::from_secs(10),
+        peer_timeout: Duration::from_secs(10),
+        ..RelayConfig::default()
+    };
+    let (control_addr, relay_stop, relay_handle) = start_relay(relay_cfg).await;
+
+    let mut host_cfg = HostConfig::new(control_addr.to_string());
+    host_cfg.local_port = Some(target_mock.addr.port());
+    host_cfg.copy_to_clipboard = false;
+    host_cfg.detect_interval = Duration::from_millis(80);
+    host_cfg.detect_probe_window = Duration::from_millis(200);
+    host_cfg.keepalive_interval = Duration::from_secs(5);
+
+    let (host_stop, host_stop_rx) = watch::channel(false);
+    let (session_tx, mut session_rx) = watch::channel(None);
+    let host_handle = tokio::spawn(async move {
+        run_host(host_cfg, host_stop_rx, Some(session_tx))
+            .await
+            .unwrap();
+    });
+
+    let session = wait_for_session(&mut session_rx).await;
+    assert_eq!(session.local_port, target_mock.addr.port());
+    assert!(
+        unrelated_mock.scdq_senders.lock().await.is_empty(),
+        "unrelated port must not be probed when local_port is explicitly configured"
+    );
+    assert!(
+        !target_mock.scdq_senders.lock().await.is_empty(),
+        "configured custom local_port must be probed directly"
+    );
+
+    // Verify end-to-end SCDQ -> SCSI reaches target_mock over the custom local_port
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let scdq = build_scdq(DiscoveryFlag::Directed, 77.5).unwrap();
+    client.send_to(&scdq, session.public_addr).await.unwrap();
+    let mut buf = [0u8; 1024];
+    let (n, src) = timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(src, session.public_addr);
+    let parsed = parse_scsi(&buf[..n]).unwrap();
+    assert_eq!(parsed.instance_name, "TestWorld");
+    assert_eq!(parsed.echo_time, 77.5);
+
+    let _ = host_stop.send(true);
+    let _ = timeout(Duration::from_secs(3), host_handle).await.unwrap();
+    let _ = relay_stop.send(true);
+    let _ = timeout(Duration::from_secs(3), relay_handle).await.unwrap();
+    target_mock.stop().await;
+    unrelated_mock.stop().await;
+}

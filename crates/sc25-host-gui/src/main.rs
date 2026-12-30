@@ -12,18 +12,19 @@ use eframe::egui::{
     self, Color32, CornerRadius, CursorIcon, FontId, Frame, Margin, RichText, Stroke,
 };
 use sc25_host::{
-    copy_text_to_clipboard, spawn_host_engine, ActiveSessionInfo, FriendlyError, HostConfig,
-    HostHandle, HostStatus, ScanReason, DEFAULT_RELAY_ADDR, RELAY_ENV_VAR,
+    copy_text_to_clipboard, normalize_local_port, parse_optional_local_port, spawn_host_engine,
+    ActiveSessionInfo, FriendlyError, HostConfig, HostHandle, HostStatus, ScanReason,
+    DEFAULT_RELAY_ADDR, RELAY_ENV_VAR,
 };
 use tokio::task::JoinHandle;
 
 use crate::i18n::{Language, Strings};
 use crate::theme::{
     apply_carbon_theme, card_frame, hero_card_frame, paint_badge_pill, paint_brand_mark,
-    paint_compact_copper_button, paint_copper_button, paint_lang_selector, paint_secondary_button,
-    paint_status_badge, paint_step_number, paint_toggle_switch, BG_CARBON, BORDER_CRISP, COPPER,
-    COPPER_HOVER, STATUS_AMBER, STATUS_GREEN, STATUS_RED, SURFACE_SUBTLE, TEXT_PRIMARY,
-    TEXT_SECONDARY,
+    paint_compact_copper_button, paint_copper_button, paint_copper_button_enabled,
+    paint_lang_selector, paint_secondary_button, paint_status_badge, paint_step_number,
+    paint_toggle_switch, BG_CARBON, BORDER_CRISP, CARD_BG, COPPER, COPPER_HOVER, STATUS_AMBER,
+    STATUS_GREEN, STATUS_RED, SURFACE_SUBTLE, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 
 const WEB_DIRECTORY_URL: &str = "https://sc25-web.pages.dev/";
@@ -32,8 +33,15 @@ const PASSWORD_SYNC_FEEDBACK_DURATION: Duration = Duration::from_secs(3);
 const SHUTDOWN_GRACE_TIMEOUT: Duration = Duration::from_millis(500);
 const GUI_MAX_REGISTER_ATTEMPTS: u32 = 6;
 const MAX_PASSWORD_INPUT_CHARS: usize = 48;
+const MAX_PORT_INPUT_CHARS: usize = 5;
 
-fn build_gui_host_config() -> HostConfig {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GuiStatus {
+    Idle,
+    Engine(HostStatus),
+}
+
+fn build_gui_host_config(local_port: Option<u16>) -> HostConfig {
     let relay = std::env::var(RELAY_ENV_VAR)
         .ok()
         .map(|s| s.trim().to_owned())
@@ -41,6 +49,7 @@ fn build_gui_host_config() -> HostConfig {
         .unwrap_or_else(|| DEFAULT_RELAY_ADDR.to_owned());
 
     let mut cfg = HostConfig::new(relay);
+    cfg.local_port = normalize_local_port(local_port);
     cfg.emit_console_logs = false;
     cfg.copy_to_clipboard = false; // Handled directly in UI so feedback badge triggers cleanly
     cfg.public_listing = false; // Always private by default; toggled live by the user
@@ -83,11 +92,14 @@ struct Sc25HostApp {
     watcher_task: Option<JoinHandle<()>>,
     egui_ctx: egui::Context,
     lang: Language,
-    status: HostStatus,
+    status: GuiStatus,
     desired_public: bool,
     share_password: bool,
     password_input: String,
     password_synced_until: Option<Instant>,
+    advanced_open: bool,
+    local_port_input: String,
+    active_local_port: Option<u16>,
     auto_copied_address: Option<String>,
     copied_until: Option<Instant>,
     closing_started: Option<Instant>,
@@ -105,29 +117,35 @@ impl Sc25HostApp {
             .build()
             .ok();
 
-        let mut app = Self {
+        Self {
             runtime,
             handle: None,
             engine_task: None,
             watcher_task: None,
             egui_ctx: cc.egui_ctx.clone(),
             lang: Language::Es,
-            status: HostStatus::Scanning {
-                reason: ScanReason::Initial,
-            },
+            status: GuiStatus::Idle,
             desired_public: false,
             share_password: false,
             password_input: String::new(),
             password_synced_until: None,
+            advanced_open: false,
+            local_port_input: String::new(),
+            active_local_port: None,
             auto_copied_address: None,
             copied_until: None,
             closing_started: None,
             allow_close: false,
             started_at: Instant::now(),
-        };
+        }
+    }
 
-        app.start_engine();
-        app
+    fn is_idle(&self) -> bool {
+        matches!(self.status, GuiStatus::Idle)
+    }
+
+    fn parsed_local_port(&self) -> Result<Option<u16>, String> {
+        parse_optional_local_port(&self.local_port_input)
     }
 
     fn reset_password_ui(&mut self) {
@@ -152,14 +170,18 @@ impl Sc25HostApp {
     }
 
     fn start_engine(&mut self) {
-        self.stop_engine_handles();
-
-        let Some(ref rt) = self.runtime else {
-            self.status = HostStatus::Error(FriendlyError::ServiceUnavailable);
+        let Ok(local_port) = self.parsed_local_port() else {
             return;
         };
 
-        let mut cfg = build_gui_host_config();
+        self.stop_engine_handles();
+
+        let Some(ref rt) = self.runtime else {
+            self.status = GuiStatus::Engine(HostStatus::Error(FriendlyError::ServiceUnavailable));
+            return;
+        };
+
+        let mut cfg = build_gui_host_config(local_port);
         cfg.public_listing = self.desired_public;
 
         let (handle, engine_task) = {
@@ -176,14 +198,26 @@ impl Sc25HostApp {
             ctx_clone.request_repaint();
         });
 
-        self.status = HostStatus::Scanning {
+        self.active_local_port = local_port;
+        self.status = GuiStatus::Engine(HostStatus::Scanning {
             reason: ScanReason::Initial,
-        };
+        });
         self.auto_copied_address = None;
+        self.copied_until = None;
         self.reset_password_ui();
         self.handle = Some(handle);
         self.engine_task = Some(engine_task);
         self.watcher_task = Some(watcher_task);
+    }
+
+    fn stop_engine_to_idle(&mut self) {
+        self.stop_engine_handles();
+        self.handle = None;
+        self.active_local_port = None;
+        self.auto_copied_address = None;
+        self.copied_until = None;
+        self.reset_password_ui();
+        self.status = GuiStatus::Idle;
     }
 
     fn stop_engine_handles(&mut self) {
@@ -196,6 +230,12 @@ impl Sc25HostApp {
     }
 
     fn begin_graceful_close(&mut self) {
+        if self.is_idle() {
+            self.allow_close = true;
+            self.egui_ctx
+                .send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
         if self.closing_started.is_none() {
             self.closing_started = Some(Instant::now());
             if let Some(ref handle) = self.handle {
@@ -212,15 +252,17 @@ impl Sc25HostApp {
     }
 
     fn sync_status(&mut self) {
-        let was_active = matches!(self.status, HostStatus::Active(_));
+        let was_active = matches!(self.status, GuiStatus::Engine(HostStatus::Active(_)));
         if let Some(ref handle) = self.handle {
-            self.status = handle.status();
+            self.status = GuiStatus::Engine(handle.status());
         }
 
         // Auto-copy to clipboard the first time we obtain a live public address, and reset
         // transient password UI if the world closes or stops requiring a password.
         let active_snapshot = match &self.status {
-            HostStatus::Active(info) => Some((info.public_address.clone(), info.password_required)),
+            GuiStatus::Engine(HostStatus::Active(info)) => {
+                Some((info.public_address.clone(), info.password_required))
+            }
             _ => None,
         };
         if let Some((public_address, password_required)) = active_snapshot {
@@ -256,12 +298,14 @@ impl Sc25HostApp {
     }
 
     fn engine_finished(&self) -> bool {
-        matches!(self.status, HostStatus::Stopped | HostStatus::Error(_))
-            || self
-                .engine_task
-                .as_ref()
-                .map(JoinHandle::is_finished)
-                .unwrap_or(true)
+        matches!(
+            self.status,
+            GuiStatus::Idle | GuiStatus::Engine(HostStatus::Stopped | HostStatus::Error(_))
+        ) || self
+            .engine_task
+            .as_ref()
+            .map(JoinHandle::is_finished)
+            .unwrap_or(true)
     }
 
     fn render_header(&mut self, ui: &mut egui::Ui, s: &Strings) {
@@ -269,12 +313,17 @@ impl Sc25HostApp {
             (STATUS_AMBER, s.status_stopped, None)
         } else {
             let phase = self.started_at.elapsed().as_secs_f32() * 3.0;
-            match self.status {
-                HostStatus::Scanning { .. } => (STATUS_AMBER, s.status_scanning, Some(phase)),
-                HostStatus::Connecting => (STATUS_AMBER, s.status_connecting, Some(phase)),
-                HostStatus::Active(_) => (STATUS_GREEN, s.status_active, None),
-                HostStatus::Error(_) => (STATUS_RED, s.status_error, None),
-                HostStatus::Stopped => (TEXT_SECONDARY, s.status_stopped, None),
+            match &self.status {
+                GuiStatus::Idle => (TEXT_SECONDARY, s.status_idle, None),
+                GuiStatus::Engine(HostStatus::Scanning { .. }) => {
+                    (STATUS_AMBER, s.status_scanning, Some(phase))
+                }
+                GuiStatus::Engine(HostStatus::Connecting) => {
+                    (STATUS_AMBER, s.status_connecting, Some(phase))
+                }
+                GuiStatus::Engine(HostStatus::Active(_)) => (STATUS_GREEN, s.status_active, None),
+                GuiStatus::Engine(HostStatus::Error(_)) => (STATUS_RED, s.status_error, None),
+                GuiStatus::Engine(HostStatus::Stopped) => (TEXT_SECONDARY, s.status_stopped, None),
             }
         };
 
@@ -296,7 +345,167 @@ impl Sc25HostApp {
         paint_status_badge(ui, dot_color, badge_label, pulse);
     }
 
-    fn render_scanning_card(&self, ui: &mut egui::Ui, reason: ScanReason, s: &Strings) {
+    fn render_idle_card(&mut self, ui: &mut egui::Ui, s: &Strings) {
+        let port_valid = self.parsed_local_port().is_ok();
+
+        card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new(s.idle_title)
+                    .size(16.0)
+                    .strong()
+                    .color(TEXT_PRIMARY),
+            );
+            ui.add_space(12.0);
+
+            for (num, text) in [
+                ("1", s.idle_step1),
+                ("2", s.idle_step2),
+                ("3", s.idle_step3),
+            ] {
+                ui.horizontal(|ui| {
+                    paint_step_number(ui, num);
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(RichText::new(text).size(13.5).color(TEXT_PRIMARY)).wrap(),
+                    );
+                });
+                ui.add_space(8.0);
+            }
+
+            ui.add_space(8.0);
+            if paint_copper_button_enabled(ui, s.start_host_button, false, port_valid).clicked() {
+                self.start_engine();
+            }
+        });
+    }
+
+    fn render_advanced_options(&mut self, ui: &mut egui::Ui, s: &Strings) {
+        let is_idle = self.is_idle();
+        let parsed = self.parsed_local_port();
+        let active_badge_port = if is_idle {
+            parsed.as_ref().ok().copied().flatten()
+        } else {
+            self.active_local_port
+        };
+
+        Frame::new()
+            .fill(CARD_BG)
+            .stroke(Stroke::new(1.0, BORDER_CRISP))
+            .corner_radius(CornerRadius::same(11))
+            .inner_margin(Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+
+                let chevron = if self.advanced_open { "▾" } else { "▸" };
+                let header_text = format!("{chevron}  {}", s.advanced_options_title);
+                let header_row = ui.horizontal(|ui| {
+                    let resp = ui
+                        .add(
+                            egui::Label::new(
+                                RichText::new(header_text)
+                                    .size(12.5)
+                                    .strong()
+                                    .color(TEXT_SECONDARY),
+                            )
+                            .sense(egui::Sense::click()),
+                        )
+                        .on_hover_cursor(CursorIcon::PointingHand);
+
+                    if !self.advanced_open {
+                        if let Some(port) = active_badge_port {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let badge = format!("{} {port}", s.game_port_badge_prefix);
+                                    paint_badge_pill(
+                                        ui,
+                                        Color32::from_rgba_unmultiplied(0xE0, 0x8E, 0x45, 24),
+                                        Color32::from_rgba_unmultiplied(0xE0, 0x8E, 0x45, 95),
+                                        COPPER_HOVER,
+                                        &badge,
+                                    );
+                                },
+                            );
+                        }
+                    }
+
+                    resp
+                });
+
+                if header_row.inner.clicked() {
+                    self.advanced_open = !self.advanced_open;
+                }
+
+                if self.advanced_open {
+                    ui.add_space(10.0);
+                    let (divider_rect, _) = ui.allocate_exact_size(
+                        egui::Vec2::new(ui.available_width(), 1.0),
+                        egui::Sense::hover(),
+                    );
+                    ui.painter().rect_filled(divider_rect, 0.0, BORDER_CRISP);
+                    ui.add_space(10.0);
+
+                    ui.label(
+                        RichText::new(s.game_port_label)
+                            .size(12.5)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.add_space(6.0);
+
+                    ui.add_enabled_ui(is_idle, |ui| {
+                        let resp = ui.add_sized(
+                            egui::Vec2::new(ui.available_width(), 32.0),
+                            egui::TextEdit::singleline(&mut self.local_port_input)
+                                .char_limit(MAX_PORT_INPUT_CHARS)
+                                .hint_text(
+                                    RichText::new(s.game_port_placeholder)
+                                        .size(12.5)
+                                        .color(TEXT_SECONDARY),
+                                )
+                                .margin(Margin::symmetric(10, 6)),
+                        );
+                        if resp.changed() {
+                            self.local_port_input.retain(|c| c.is_ascii_digit());
+                        }
+                    });
+
+                    ui.add_space(6.0);
+                    if !is_idle {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(s.game_port_locked_hint)
+                                    .size(11.5)
+                                    .color(TEXT_SECONDARY),
+                            )
+                            .wrap(),
+                        );
+                    } else if parsed.is_err() {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(s.game_port_invalid)
+                                    .size(11.5)
+                                    .color(STATUS_RED),
+                            )
+                            .wrap(),
+                        );
+                    } else {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(s.game_port_helper)
+                                    .size(11.5)
+                                    .color(TEXT_SECONDARY),
+                            )
+                            .wrap(),
+                        );
+                    }
+                }
+            });
+    }
+
+    fn render_scanning_card(&mut self, ui: &mut egui::Ui, reason: ScanReason, s: &Strings) {
+        let custom_port = self.active_local_port;
         card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
 
@@ -318,6 +527,28 @@ impl Sc25HostApp {
                                     .color(STATUS_AMBER),
                             )
                             .wrap(),
+                        );
+                    });
+                ui.add_space(12.0);
+            }
+
+            if let Some(port) = custom_port {
+                let notice = s
+                    .custom_port_scanning_notice
+                    .replace("{port}", &port.to_string());
+                Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(0xF5, 0x9E, 0x0B, 20))
+                    .stroke(Stroke::new(
+                        1.0,
+                        Color32::from_rgba_unmultiplied(0xF5, 0x9E, 0x0B, 85),
+                    ))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(11))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(
+                            egui::Label::new(RichText::new(notice).size(12.5).color(STATUS_AMBER))
+                                .wrap(),
                         );
                     });
                 ui.add_space(12.0);
@@ -377,10 +608,15 @@ impl Sc25HostApp {
                         .wrap(),
                     );
                 });
+
+            ui.add_space(14.0);
+            if paint_secondary_button(ui, s.stop_button, true).clicked() {
+                self.stop_engine_to_idle();
+            }
         });
     }
 
-    fn render_connecting_card(&self, ui: &mut egui::Ui, s: &Strings) {
+    fn render_connecting_card(&mut self, ui: &mut egui::Ui, s: &Strings) {
         card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(
@@ -398,6 +634,10 @@ impl Sc25HostApp {
                 )
                 .wrap(),
             );
+            ui.add_space(14.0);
+            if paint_secondary_button(ui, s.stop_button, true).clicked() {
+                self.stop_engine_to_idle();
+            }
         });
     }
 
@@ -709,27 +949,40 @@ impl Sc25HostApp {
                 }
             }
         });
+
+        ui.add_space(10.0);
+        if paint_secondary_button(ui, s.stop_button, true).clicked() {
+            self.stop_engine_to_idle();
+        }
     }
 
     fn render_error_card(&mut self, ui: &mut egui::Ui, err: FriendlyError, s: &Strings) {
         let (title, body) = s.error_copy(err);
+        let port_valid = self.parsed_local_port().is_ok();
         card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(RichText::new(title).size(16.0).strong().color(STATUS_RED));
             ui.add_space(8.0);
             ui.add(egui::Label::new(RichText::new(body).size(13.5).color(TEXT_SECONDARY)).wrap());
             ui.add_space(14.0);
-            if paint_copper_button(ui, s.retry_button, false).clicked() {
+            if paint_copper_button_enabled(ui, s.retry_button, false, port_valid).clicked() {
                 self.start_engine();
+            }
+            ui.add_space(8.0);
+            if paint_secondary_button(ui, s.stop_button, true).clicked() {
+                self.stop_engine_to_idle();
             }
         });
     }
 
     fn render_footer(&mut self, ui: &mut egui::Ui, s: &Strings) {
         let closing = self.closing_started.is_some();
+        let is_idle = self.is_idle();
         ui.horizontal(|ui| {
             let btn_label = if closing {
                 s.closing_label
+            } else if is_idle {
+                s.close_button
             } else {
                 s.stop_and_close
             };
@@ -784,7 +1037,7 @@ impl eframe::App for Sc25HostApp {
         // Low-overhead periodic repaints only for subtle scanning/connecting pulse or feedback timers.
         if matches!(
             self.status,
-            HostStatus::Scanning { .. } | HostStatus::Connecting
+            GuiStatus::Engine(HostStatus::Scanning { .. } | HostStatus::Connecting)
         ) {
             ctx.request_repaint_after(Duration::from_millis(200));
         } else {
@@ -843,23 +1096,37 @@ impl eframe::App for Sc25HostApp {
 
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
-                    .show(ui, |ui| match &status_snapshot {
-                        HostStatus::Scanning { reason } => {
-                            self.render_scanning_card(ui, *reason, s);
+                    .show(ui, |ui| {
+                        match &status_snapshot {
+                            GuiStatus::Idle => {
+                                self.render_idle_card(ui, s);
+                            }
+                            GuiStatus::Engine(HostStatus::Scanning { reason }) => {
+                                self.render_scanning_card(ui, *reason, s);
+                            }
+                            GuiStatus::Engine(HostStatus::Connecting) => {
+                                self.render_connecting_card(ui, s);
+                            }
+                            GuiStatus::Engine(HostStatus::Active(info)) => {
+                                self.render_active_view(ui, info, s);
+                            }
+                            GuiStatus::Engine(HostStatus::Error(err)) => {
+                                self.render_error_card(ui, *err, s);
+                            }
+                            GuiStatus::Engine(HostStatus::Stopped) => {
+                                card_frame().show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(
+                                        RichText::new(s.closing_label)
+                                            .size(14.0)
+                                            .color(TEXT_SECONDARY),
+                                    );
+                                });
+                            }
                         }
-                        HostStatus::Connecting => self.render_connecting_card(ui, s),
-                        HostStatus::Active(info) => self.render_active_view(ui, info, s),
-                        HostStatus::Error(err) => self.render_error_card(ui, *err, s),
-                        HostStatus::Stopped => {
-                            card_frame().show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.label(
-                                    RichText::new(s.closing_label)
-                                        .size(14.0)
-                                        .color(TEXT_SECONDARY),
-                                );
-                            });
-                        }
+
+                        ui.add_space(10.0);
+                        self.render_advanced_options(ui, s);
                     });
             });
     }
@@ -892,4 +1159,25 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| Ok(Box::new(Sc25HostApp::new(cc)))),
     )
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gui_host_config_handles_automatic_and_custom_local_ports() {
+        let auto_cfg = build_gui_host_config(None);
+        assert_eq!(auto_cfg.local_port, None);
+        assert!(auto_cfg.validate().is_ok());
+
+        let zero_cfg = build_gui_host_config(Some(0));
+        assert_eq!(zero_cfg.local_port, None);
+        assert!(zero_cfg.validate().is_ok());
+
+        let custom_cfg = build_gui_host_config(Some(45123));
+        assert_eq!(custom_cfg.local_port, Some(45123));
+        assert!(custom_cfg.validate().is_ok());
+    }
 }

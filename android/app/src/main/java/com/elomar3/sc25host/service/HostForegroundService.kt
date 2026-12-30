@@ -77,7 +77,8 @@ class HostForegroundService : Service() {
             ACTION_START, null -> {
                 val initialPublic = intent?.getBooleanExtra(EXTRA_INITIAL_PUBLIC, false) ?: false
                 val initialPassword = intent?.getStringExtra(EXTRA_INITIAL_PASSWORD)
-                startHostSession(initialPublic, initialPassword)
+                val localPort = intent?.getIntExtra(EXTRA_LOCAL_PORT, 0) ?: 0
+                startHostSession(initialPublic, initialPassword, localPort)
                 return START_STICKY
             }
 
@@ -85,8 +86,21 @@ class HostForegroundService : Service() {
         }
     }
 
-    private fun startHostSession(initialPublic: Boolean, initialPassword: String?) {
+    private fun startHostSession(
+        initialPublic: Boolean,
+        initialPassword: String?,
+        localPort: Int,
+    ) {
+        if (localPort != 0 && localPort !in 1..65535) {
+            HostSessionRepository.updateActiveLocalPort(0)
+            val errorState = HostUiState.Error(HostErrorCode.UNKNOWN)
+            HostSessionRepository.updateState(errorState)
+            promoteToForeground(errorState)
+            return
+        }
+
         val initialState = HostUiState.Scanning(ScanReason.INITIAL)
+        HostSessionRepository.updateActiveLocalPort(localPort)
         HostSessionRepository.updateState(initialState)
         promoteToForeground(initialState)
         acquireLocks()
@@ -115,7 +129,12 @@ class HostForegroundService : Service() {
                 }
             }
 
-            val started = Sc25HostNative.nativeStart(callback, initialPublic, initialPassword)
+            val started = Sc25HostNative.nativeStart(
+                callback,
+                initialPublic,
+                initialPassword,
+                localPort,
+            )
             if (!started) {
                 nativeSessionRunning.set(false)
                 if (sessionGeneration.get() == generation) {
@@ -141,6 +160,7 @@ class HostForegroundService : Service() {
                     Sc25HostNative.nativeStop()
                 }
             } finally {
+                HostSessionRepository.updateActiveLocalPort(0)
                 HostSessionRepository.updateState(HostUiState.Idle)
                 mainHandler.post {
                     try {
@@ -337,6 +357,7 @@ class HostForegroundService : Service() {
     override fun onDestroy() {
         sessionGeneration.incrementAndGet()
         val needsNativeStop = nativeSessionRunning.getAndSet(false)
+        HostSessionRepository.updateActiveLocalPort(0)
         HostSessionRepository.updateState(HostUiState.Idle)
         releaseLocks()
         if (needsNativeStop && Sc25HostNative.ensureLoaded()) {
@@ -369,11 +390,13 @@ class HostForegroundService : Service() {
 
         const val EXTRA_INITIAL_PUBLIC = "extra_initial_public"
         const val EXTRA_INITIAL_PASSWORD = "extra_initial_password"
+        const val EXTRA_LOCAL_PORT = "extra_local_port"
 
         fun start(
             context: Context,
             initialPublic: Boolean = false,
             initialPassword: String? = null,
+            localPort: Int = 0,
         ) {
             val intent = Intent(context, HostForegroundService::class.java).apply {
                 action = ACTION_START
@@ -381,6 +404,7 @@ class HostForegroundService : Service() {
                 if (initialPassword != null) {
                     putExtra(EXTRA_INITIAL_PASSWORD, initialPassword)
                 }
+                putExtra(EXTRA_LOCAL_PORT, localPort)
             }
             ContextCompat.startForegroundService(context, intent)
         }
